@@ -1,0 +1,75 @@
+version: '3.8'
+
+services:
+  # ============================================================
+  # Postgres for Airflow metadata
+  # ============================================================
+  postgres:
+    image: postgres:15-alpine
+    hostname: postgres
+    container_name: streamforge-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # Airflow Standalone (webserver + scheduler in one)
+  # ============================================================
+  airflow:
+    image: apache/airflow:2.9.0-python3.11
+    hostname: airflow
+    container_name: streamforge-airflow
+    entrypoint: /bin/bash
+    command: >
+      -c "
+      airflow db migrate &&
+      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com &&
+      airflow standalone
+      "
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__WEBSERVER__SECRET_KEY: streamforge-secret-key
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    ports:
+      - "18080:8080"
+    volumes:
+      - ../../dags:/opt/airflow/dags
+      - ../../spark:/opt/spark-apps
+      - ../../data:/opt/data
+      - airflow_logs:/opt/airflow/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - streamforge-network
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+
+volumes:
+  postgres_data:
+  airflow_logs:
+
+networks:
+  streamforge-network:
+    driver: bridge
