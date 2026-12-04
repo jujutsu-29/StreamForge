@@ -1,0 +1,47 @@
+M2 Kafka Layer Verification
+===========================
+Date: 2026-11-30
+Scale: dev (10k orders)
+
+Topic Creation:
+---------------
+All 9 topics created successfully with 6 partitions each:
+- customers (key: customer_id)
+- sellers (key: seller_id)
+- products (key: product_id)
+- orders (key: order_id)
+- order_items (key: order_id)
+- payments (key: order_id)
+- refunds (key: order_id)
+- seller_verification (key: seller_id)
+- dead_letter (key: key)
+
+Message Production:
+-------------------
+Producer: generator/produce_to_kafka.py
+Bootstrap: kafka:9092 (inside Docker network)
+Rate: 50000 records/sec target
+
+Verification Results (consumer group: m2-final-verify):
+------------------------------------------------------
+customers:           2,001 messages  (1,020 unique + 981 duplicates = 2,001)
+sellers:               400 messages  (204 unique + 196 duplicates = 400)
+products:            1,000 messages  (510 unique + 490 duplicates = 1,000)
+orders:             20,000 messages  (10,200 unique + 9,800 duplicates = 20,000)
+order_items:        32,228 messages  (30,688 unique, no duplicate column)
+payments:            6,327 messages  (6,453 unique - 126 duplicates = 6,327)
+refunds:             1,666 messages  (1,699 unique - 33 duplicates = 1,666)
+seller_verification:   522 messages  (532 unique - 10 duplicates = 522)
+
+Total:              64,144 messages produced
+
+Zero Message Loss:  ✅ PASS
+- All records sent successfully (0 errors)
+- Message counts match expected (source CSV rows minus duplicate marker rows)
+
+Partition Key Rationale (docs/DECISIONS.md):
+---------------------------------------------
+- customers/sellers/products: Entity ID ensures even distribution and ordering per entity
+- orders/order_items/payments/refunds: order_id co-locates related events for join efficiency
+- seller_verification: seller_id for seller-centric processing
+

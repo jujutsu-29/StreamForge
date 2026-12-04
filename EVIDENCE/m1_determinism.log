@@ -1,0 +1,13 @@
+Verifying deterministic generation with seed=42, scale=dev
+
+=== Run 1 ===
+Hash 1: 7a901583c1bc0c847f661dc5397859f07337dd71f19e84a5121e7169e0c69dd1
+
+=== Run 2 ===
+Hash 2: 7a901583c1bc0c847f661dc5397859f07337dd71f19e84a5121e7169e0c69dd1
+
+=== Comparison ===
+Hash 1: 7a901583c1bc0c847f661dc5397859f07337dd71f19e84a5121e7169e0c69dd1
+Hash 2: 7a901583c1bc0c847f661dc5397859f07337dd71f19e84a5121e7169e0c69dd1
+
+✅ PASS: Deterministic generation verified - same seed produces identical output
