@@ -2,7 +2,7 @@
 """
 StreamForge Silver Reconciliation - Full pipeline verification per run.
 Compares: source (generated CSV) -> Bronze -> Silver -> Gold -> Quarantine.
-Exits non-zero if delta is outside documented tolerance.
+Exits non-zero if delta is outside documented tolerance (5%).
 """
 
 import os
@@ -306,8 +306,8 @@ class SilverReconciliation:
                 'orders': 'fact_orders',
                 'order_items': 'fact_orders',
                 'payments': 'fact_payments',
-                'refunds': 'fact_payments',
-                'seller_verification': 'fact_payments',
+                'refunds': 'fact_refunds',
+                'seller_verification': 'fact_seller_verification',
             }
             gold_table = gold_table_map.get(topic, '')
             gold_df = self.read_gold(gold_table) if gold_table else self.spark.createDataFrame([], [])

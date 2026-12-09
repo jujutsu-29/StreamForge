@@ -3,6 +3,10 @@
 StreamForge Gold Layer Build - Star Schema with True SCD2 Dimensions
 Builds: dim_customer (SCD2), dim_seller (SCD2), dim_product (SCD1), dim_date,
         fact_orders, fact_payments, fact_refunds, fact_seller_verification
+
+SCD2 built from Bronze version history with window functions + idempotent MERGE.
+Surrogate keys: xxhash64(business_key + version_timestamp) for SCD2, xxhash64(business_key) for SCD1/facts.
+Unknown member: sk = -1 for all dimensions.
 """
 
 import os
@@ -34,6 +38,112 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# ============================================================
+# SCD2 Helper Functions (unit-testable, no Delta dependency)
+# ============================================================
+
+def build_scd2_versions(df: DataFrame, key: str, tracked_cols: List[str], ts_col: str, sk_name: str, offset_col: str = "_kafka_offset") -> DataFrame:
+    """
+    Build SCD2 version intervals from Bronze/Silver change history.
+
+    Steps:
+    1) One row per (key, ts): highest offset wins
+    2) Drop versions where no tracked attribute changed
+    3) Build intervals with valid_from/valid_to, is_current, stable surrogate key
+
+    Returns DataFrame with: key, tracked_cols..., valid_from, valid_to, is_current, sk_name
+    """
+    from pyspark.sql import Window
+    from pyspark.sql import functions as F
+
+    # 1) One row per (key, ts): highest offset wins
+    w_dup = Window.partitionBy(key, ts_col).orderBy(F.col(offset_col).desc())
+    v = (df.withColumn("_rn", F.row_number().over(w_dup))
+            .filter(F.col("_rn") == 1)
+            .drop("_rn"))
+
+    # 2) Drop versions where no tracked attribute changed
+    w = Window.partitionBy(key).orderBy(F.col(ts_col), F.col(offset_col))
+    v = v.withColumn("_h", F.xxhash64(*[F.col(c) for c in tracked_cols]))
+    v = v.withColumn("_prev_h", F.lag("_h").over(w))
+    v = v.filter(F.col("_prev_h").isNull() | (F.col("_h") != F.col("_prev_h")))
+
+    # 3) Intervals
+    v = (v.withColumn("_next_ts", F.lead(ts_col).over(w))
+            .withColumn("_is_first", F.row_number().over(w) == 1)
+            .withColumn("_version_ts", F.col(ts_col))
+            # first version valid "since forever" so early facts still resolve
+            .withColumn("valid_from", F.when(F.col("_is_first"),
+                         F.lit("1900-01-01 00:00:00").cast("timestamp")).otherwise(F.col(ts_col)))
+            .withColumn("valid_to", F.col("_next_ts"))
+            .withColumn("is_current", F.col("_next_ts").isNull())
+            # stable surrogate key: hash of business key + version timestamp
+            .withColumn(sk_name, F.xxhash64(F.col(key), F.col("_version_ts").cast("string"))))
+
+    # Select output columns
+    output_cols = [key] + tracked_cols + ["valid_from", "valid_to", "is_current", sk_name]
+    return v.select(*output_cols)
+
+
+def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str, business_key: str = None) -> None:
+    """
+    Idempotent MERGE for SCD2 dimension.
+
+    Logic:
+    - Match on business key (e.g., customer_id)
+    - When a new version arrives for an existing business key:
+      - Close the currently active row (set valid_to = new version's valid_from, is_current = false)
+      - Insert the new version (with its own surrogate key)
+    - Only the LATEST version per business key should be passed in versions DataFrame
+
+    Args:
+        spark: SparkSession
+        versions: DataFrame with new versions (must include sk and business_key columns).
+                  Should contain only the LATEST version per business key.
+        path: Delta table path
+        sk: surrogate key column name
+        business_key: business key column name (for matching). If None, defaults to sk without "_sk" suffix.
+    """
+    from delta.tables import DeltaTable
+    from pyspark.sql import functions as F
+
+    if business_key is None:
+        # Try to infer business key from sk name (e.g., "customer_sk" -> "customer_id")
+        if sk.endswith("_sk"):
+            business_key = sk[:-3] + "_id"
+        else:
+            business_key = sk
+
+        if not DeltaTable.isDeltaTable(spark, path):
+            versions.write.format("delta").mode("overwrite").save(path)
+            return
+
+        target = DeltaTable.forPath(spark, path)
+
+        # Build update set: close the old current row
+        update_set = {
+            "valid_to": F.col("s.valid_from"),  # Close at new version's valid_from
+            "is_current": F.lit(False),
+        }
+
+        # Step 1: Close the currently active row for each business key in versions
+        # Only match the CURRENTLY ACTIVE row (is_current = true AND valid_to is null)
+        # When matched AND target is current AND source is current (new version arriving):
+        # - Close the old current row (set valid_to = source.valid_from, is_current = false)
+        (target.alias("t")
+            .merge(versions.alias("s"), f"t.{business_key} = s.{business_key} AND t.is_current = true AND t.valid_to is null")
+            .whenMatchedUpdate(
+                condition=f"t.is_current = true AND s.is_current = true",
+                set=update_set
+            )
+            .execute())
+
+        # Step 2: Insert the new versions
+        # Use overwrite with mergeSchema to append new versions
+        # This is simpler and more reliable than trying to do it in a single MERGE
+        versions.write.format("delta").mode("append").option("mergeSchema", "true").save(path)
+
+
 class GoldBuilder:
     """Gold layer builder with SCD2 dimensions and fact tables."""
 
@@ -42,24 +152,33 @@ class GoldBuilder:
         self.spark = None
 
     def create_spark_session(self) -> SparkSession:
-        """Create Spark session with Delta Lake and S3 support."""
         s3_config = get_s3_config()
-
         self.spark = get_spark_session(
             self.app_name,
             **{f"spark.hadoop.{k}": v for k, v in s3_config.items()}
         )
-
         self.spark.sparkContext.setLogLevel("WARN")
         logger.info("Spark session created successfully")
         return self.spark
 
+    def read_bronze(self, topic: str) -> DataFrame:
+        """Read Bronze Delta table (for SCD2 version history)."""
+        delta_config = get_delta_config()
+        base_path = delta_config["path"]
+        table_path = f"{base_path}/{topic}"
+        try:
+            df = self.spark.read.format("delta").load(table_path)
+            logger.info(f"Bronze {topic}: {df.count()} records")
+            return df
+        except Exception as e:
+            logger.warning(f"Could not read Bronze {topic}: {e}")
+            return self.spark.createDataFrame([], TOPIC_SCHEMAS.get(topic))
+
     def read_silver(self, topic: str) -> DataFrame:
-        """Read Silver Delta table."""
+        """Read Silver Delta table (for fact joins)."""
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "silver")
         table_path = f"{base_path}/{topic}"
-
         try:
             df = self.spark.read.format("delta").load(table_path)
             logger.info(f"Silver {topic}: {df.count()} records")
@@ -69,11 +188,9 @@ class GoldBuilder:
             return self.spark.createDataFrame([], TOPIC_SCHEMAS.get(topic))
 
     def read_gold(self, table_name: str) -> DataFrame:
-        """Read Gold Delta table."""
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/{table_name}"
-
         try:
             df = self.spark.read.format("delta").load(table_path)
             logger.info(f"Gold {table_name}: {df.count()} records")
@@ -82,45 +199,22 @@ class GoldBuilder:
             logger.warning(f"Could not read Gold {table_name}: {e}")
             return self.spark.createDataFrame([], [])
 
-    def get_next_sk(self, table_name: str, start_value: int = 1) -> int:
-        """Get next surrogate key value for a dimension table."""
-        delta_config = get_delta_config()
-        base_path = delta_config["path"].replace("bronze", "gold")
-        sk_path = f"{base_path}/_sk_counters/{table_name}"
-
-        try:
-            counter_df = self.spark.read.format("delta").load(sk_path)
-            current = counter_df.agg(F.max("value")).collect()[0][0]
-            next_val = current + 1 if current else start_value
-        except:
-            next_val = start_value
-
-        # Update counter
-        counter_df = self.spark.createDataFrame([(next_val,)], ["value"])
-        counter_df.write.format("delta").mode("overwrite").save(sk_path)
-
-        return next_val
-
     # ============================================================
     # SCD2 Dimension Builders
     # ============================================================
 
     def build_dim_date(self) -> DataFrame:
-        """Build date dimension table (SCD1)."""
-        logger.info("Building dim_date...")
-
+        logger.info("Building dim_date (SCD1)...")
         from datetime import timedelta
         ref_date = datetime(2026, 1, 1).date()
         end_date = datetime(2030, 12, 31).date()
-
         dates = []
         current = ref_date
         while current <= end_date:
             dates.append({
                 "date_key": int(current.strftime("%Y%m%d")),
                 "date": current,
-                "day": current.day,
-                "month": current.month,
+                "day": current.day, "month": current.month,
                 "quarter": (current.month - 1) // 3 + 1,
                 "year": current.year,
                 "day_of_week": current.weekday(),
@@ -130,169 +224,116 @@ class GoldBuilder:
                 "week_of_year": current.isocalendar()[1],
             })
             current += timedelta(days=1)
-
         df = self.spark.createDataFrame(dates)
         logger.info(f"dim_date: {df.count()} records")
         return df
 
     def build_dim_customer(self) -> DataFrame:
-        """Build customer dimension with TRUE SCD2 via MERGE."""
-        logger.info("Building dim_customer (SCD2)...")
+        """Build dim_customer SCD2 from Bronze version history."""
+        logger.info("Building dim_customer (SCD2 from Bronze)...")
 
-        silver_df = self.read_silver("customers")
-        if silver_df.count() == 0:
-            logger.warning("No Silver customer data")
+        bronze_df = self.read_bronze("customers")
+        if bronze_df.count() == 0:
+            logger.warning("No Bronze customer data")
             return self.spark.createDataFrame([], self._get_customer_schema())
 
-        # Get existing SCD2 table
+        # Apply PII hashing BEFORE building SCD2 (email, phone)
+        # PII hashing already done in Silver, but Bronze has raw - need to hash here
+        # Actually PII hashing is done in Silver; Bronze keeps raw for audit
+        # We read from Bronze for SCD2 history, then hash before writing Gold
+        # But wait - Silver already has hashed PII. Bronze has raw.
+        # For SCD2 we need history from Bronze, but Gold should have hashed PII.
+        # So: build SCD2 from Bronze, then hash PII columns before writing Gold.
+
+        # Tracked columns for SCD2 change detection
+        tracked_cols = ["email", "phone", "first_name", "last_name",
+                        "address", "city", "state", "zip_code", "country"]
+        ts_col = "updated_at"
+        key = "customer_id"
+        sk_name = "customer_sk"
+
+        # Build SCD2 versions from Bronze
+        versions = build_scd2_versions(
+            bronze_df, key, tracked_cols, ts_col, sk_name, "_kafka_offset"
+        )
+
+        # Apply PII hashing to tracked cols before writing Gold
+        # Hash email, phone
+        def hash_pii(val, salt="streamforge-pii-salt-2026"):
+            if val is None:
+                return None
+            import hashlib
+            return hashlib.sha256(f"{salt}:{val}".encode()).hexdigest()
+
+        hash_udf = F.udf(hash_pii, StringType())
+        for col in ["email", "phone"]:
+            if col in versions.columns:
+                versions = versions.withColumn(col, hash_udf(F.col(col)))
+
+        # Write via idempotent MERGE
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_customer"
 
-        from delta.tables import DeltaTable
+        merge_scd2(self.spark, versions, table_path, "customer_sk", "customer_id")
 
-        # Prepare source data with SCD2 columns
-        window = Window.orderBy("customer_id")
-        sk_start = self.get_next_sk("dim_customer")
+        # Add unknown member
+        schema = {f.name: f.dataType for f in self._get_customer_schema().fields}
+        add_unknown_member(self.spark, table_path, schema, "customer_sk", "customer_id")
 
-        source_df = silver_df.withColumn("customer_sk", F.row_number().over(window) + sk_start - 1) \
-                             .withColumn("valid_from", F.col("updated_at")) \
-                             .withColumn("valid_to", F.lit(None).cast(TimestampType())) \
-                             .withColumn("is_current", F.lit(True)) \
-                             .withColumn("_gold_ts", F.current_timestamp())
-
-        source_df = source_df.select(
-            "customer_sk", "customer_id", "email", "phone", "first_name", "last_name",
-            "address", "city", "state", "zip_code", "country",
-            "valid_from", "valid_to", "is_current", "_gold_ts"
-        )
-
-        # MERGE for SCD2
-        if DeltaTable.isDeltaTable(self.spark, table_path):
-            target_table = DeltaTable.forPath(self.spark, table_path)
-
-            # SCD2 merge logic:
-            # 1. Close existing current records that have changed
-            # 2. Insert new records (new business keys or changed attributes)
-            target_table.alias("target").merge(
-                source_df.alias("source"),
-                "target.customer_id = source.customer_id"
-            ).whenMatchedUpdate(
-                condition="""
-                    target.is_current = true AND
-                    (target.email != source.email OR
-                     target.phone != source.phone OR
-                     target.first_name != source.first_name OR
-                     target.last_name != source.last_name OR
-                     target.address != source.address OR
-                     target.city != source.city OR
-                     target.state != source.state OR
-                     target.zip_code != source.zip_code OR
-                     target.country != source.country)
-                """,
-                set={
-                    "valid_to": "source.valid_from",
-                    "is_current": "false",
-                    "_gold_ts": "source._gold_ts"
-                }
-            ).whenNotMatchedInsertAll().execute()
-
-            logger.info(f"dim_customer SCD2 MERGE completed")
-        else:
-            # First run
-            source_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
-            logger.info(f"Created new dim_customer table")
-
-        # Read back to return count
         result_df = self.spark.read.format("delta").load(table_path)
         logger.info(f"dim_customer: {result_df.count()} records")
         return result_df
 
     def build_dim_seller(self) -> DataFrame:
-        """Build seller dimension with TRUE SCD2 via MERGE."""
-        logger.info("Building dim_seller (SCD2)...")
-
-        silver_df = self.read_silver("sellers")
-        if silver_df.count() == 0:
-            logger.warning("No Silver seller data")
+        logger.info("Building dim_seller (SCD2 from Bronze)...")
+        bronze_df = self.read_bronze("sellers")
+        if bronze_df.count() == 0:
+            logger.warning("No Bronze seller data")
             return self.spark.createDataFrame([], self._get_seller_schema())
+
+        tracked_cols = ["email", "phone", "business_name", "tax_id",
+                        "address", "city", "state", "zip_code", "country", "bank_account"]
+        ts_col = "updated_at"
+        key = "seller_id"
+        sk_name = "seller_sk"
+
+        versions = build_scd2_versions(
+            bronze_df, key, tracked_cols, ts_col, sk_name, "_kafka_offset"
+        )
+
+        # Hash PII
+        hash_udf = F.udf(lambda v, s="streamforge-pii-salt-2026":
+                         None if v is None else __import__('hashlib').sha256(f"{s}:{v}".encode()).hexdigest(), StringType())
+        for col in ["email", "phone", "bank_account"]:
+            if col in versions.columns:
+                versions = versions.withColumn(col, hash_udf(F.col(col)))
 
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_seller"
 
-        from delta.tables import DeltaTable
+        merge_scd2(self.spark, versions, table_path, "seller_sk", "seller_id")
 
-        window = Window.orderBy("seller_id")
-        sk_start = self.get_next_sk("dim_seller")
-
-        source_df = silver_df.withColumn("seller_sk", F.row_number().over(window) + sk_start - 1) \
-                             .withColumn("valid_from", F.col("updated_at")) \
-                             .withColumn("valid_to", F.lit(None).cast(TimestampType())) \
-                             .withColumn("is_current", F.lit(True)) \
-                             .withColumn("_gold_ts", F.current_timestamp())
-
-        source_df = source_df.select(
-            "seller_sk", "seller_id", "email", "phone", "business_name", "tax_id",
-            "address", "city", "state", "zip_code", "country", "bank_account",
-            "valid_from", "valid_to", "is_current", "_gold_ts"
-        )
-
-        # MERGE for SCD2
-        if DeltaTable.isDeltaTable(self.spark, table_path):
-            target_table = DeltaTable.forPath(self.spark, table_path)
-
-            target_table.alias("target").merge(
-                source_df.alias("source"),
-                "target.seller_id = source.seller_id"
-            ).whenMatchedUpdate(
-                condition="""
-                    target.is_current = true AND
-                    (target.email != source.email OR
-                     target.phone != source.phone OR
-                     target.business_name != source.business_name OR
-                     target.tax_id != source.tax_id OR
-                     target.address != source.address OR
-                     target.city != source.city OR
-                     target.state != source.state OR
-                     target.zip_code != source.zip_code OR
-                     target.country != source.country OR
-                     target.bank_account != source.bank_account)
-                """,
-                set={
-                    "valid_to": "source.valid_from",
-                    "is_current": "false",
-                    "_gold_ts": "source._gold_ts"
-                }
-            ).whenNotMatchedInsertAll().execute()
-
-            logger.info(f"dim_seller SCD2 MERGE completed")
-        else:
-            source_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
-            logger.info(f"Created new dim_seller table")
+        schema = {f.name: f.dataType for f in self._get_seller_schema().fields}
+        add_unknown_member(self.spark, table_path, schema, "seller_sk", "seller_id")
 
         result_df = self.spark.read.format("delta").load(table_path)
         logger.info(f"dim_seller: {result_df.count()} records")
         return result_df
 
     def build_dim_product(self) -> DataFrame:
-        """Build product dimension (SCD1)."""
+        """SCD1 - stable surrogate key from product_id."""
         logger.info("Building dim_product (SCD1)...")
-
         silver_df = self.read_silver("products")
         if silver_df.count() == 0:
             logger.warning("No Silver product data")
             return self.spark.createDataFrame([], self._get_product_schema())
 
-        delta_config = get_delta_config()
-        base_path = delta_config["path"].replace("bronze", "gold")
-        table_path = f"{base_path}/dim_product"
-
-        window = Window.orderBy("product_id")
-        sk_start = self.get_next_sk("dim_product")
-
-        source_df = silver_df.withColumn("product_sk", F.row_number().over(window) + sk_start - 1) \
-                             .withColumn("_gold_ts", F.current_timestamp())
+        # Stable SK: hash of product_id
+        source_df = silver_df.withColumn("product_sk",
+            F.xxhash64(F.col("product_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+        ).withColumn("_gold_ts", F.current_timestamp())
 
         source_df = source_df.select(
             "product_sk", "product_id", "seller_id", "name", "description",
@@ -300,18 +341,19 @@ class GoldBuilder:
             "weight_kg", "dimensions_cm", "_gold_ts"
         )
 
-        # SCD1: full overwrite (or MERGE with update all)
+        delta_config = get_delta_config()
+        base_path = delta_config["path"].replace("bronze", "gold")
+        table_path = f"{base_path}/dim_product"
+
         from delta.tables import DeltaTable
         if DeltaTable.isDeltaTable(self.spark, table_path):
-            target_table = DeltaTable.forPath(self.spark, table_path)
-            target_table.alias("target").merge(
-                source_df.alias("source"),
-                "target.product_id = source.product_id"
+            target = DeltaTable.forPath(self.spark, table_path)
+            target.alias("t").merge(
+                source_df.alias("s"),
+                "t.product_id = s.product_id"
             ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
-            logger.info(f"dim_product SCD1 MERGE completed")
         else:
             source_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
-            logger.info(f"Created new dim_product table")
 
         result_df = self.spark.read.format("delta").load(table_path)
         logger.info(f"dim_product: {result_df.count()} records")
@@ -322,36 +364,28 @@ class GoldBuilder:
     # ============================================================
 
     def build_fact_orders(self) -> DataFrame:
-        """Build fact_orders with point-in-time SCD2 joins."""
         logger.info("Building fact_orders...")
-
         orders_df = self.read_silver("orders")
         if orders_df.count() == 0:
-            logger.warning("No Silver orders data")
             return self.spark.createDataFrame([], self._get_fact_orders_schema())
 
-        # Load dimensions with point-in-time logic
         dim_customer = self.read_gold("dim_customer")
         dim_seller = self.read_gold("dim_seller")
         dim_date = self.read_gold("dim_date")
         order_items_df = self.read_silver("order_items")
 
         # Point-in-time join to customer SCD2
-        # Join on customer_id AND order_ts BETWEEN valid_from AND valid_to (or valid_to IS NULL)
         fact_df = orders_df.alias("o").join(
             dim_customer.alias("c"),
             (F.col("o.customer_id") == F.col("c.customer_id")) &
             (F.col("o.order_ts") >= F.col("c.valid_from")) &
             ((F.col("c.valid_to").isNull()) | (F.col("o.order_ts") < F.col("c.valid_to"))),
             "left"
-        ).select(
-            "o.*", F.col("c.customer_sk").alias("customer_sk")
-        )
+        ).select("o.*", F.col("c.customer_sk").alias("customer_sk"))
 
-        # Get seller from order_items, then point-in-time join to seller SCD2
+        # Point-in-time join to seller SCD2 via order_items
         if order_items_df.count() > 0:
             oi_seller = order_items_df.groupBy("order_id").agg(F.first("seller_id").alias("seller_id"))
-
             fact_df = fact_df.alias("f").join(
                 oi_seller.alias("oi"),
                 F.col("f.order_id") == F.col("oi.order_id"),
@@ -362,24 +396,26 @@ class GoldBuilder:
                 (F.col("f.order_ts") >= F.col("s.valid_from")) &
                 ((F.col("s.valid_to").isNull()) | (F.col("f.order_ts") < F.col("s.valid_to"))),
                 "left"
-            ).select(
-                "f.*", F.col("s.seller_sk").alias("seller_sk")
-            )
+            ).select("f.*", F.col("s.seller_sk").alias("seller_sk"))
 
-            # Add order item aggregations
             oi_agg = order_items_df.groupBy("order_id").agg(
                 F.count("order_item_id").alias("line_item_count"),
                 F.sum("total_price").alias("items_total")
             )
             fact_df = fact_df.join(oi_agg, "order_id", "left")
         else:
-            fact_df = fact_df.withColumn("seller_sk", F.lit(None).cast(LongType()))
+            fact_df = fact_df.withColumn("seller_sk", F.lit(-1).cast(LongType()))
+
+        # Unknown member fallback
+        fact_df = fact_df.withColumn("customer_sk", F.coalesce(F.col("customer_sk"), F.lit(-1)))
+        fact_df = fact_df.withColumn("seller_sk", F.coalesce(F.col("seller_sk"), F.lit(-1)))
 
         # Join date dimension
         fact_df = fact_df.withColumn("order_date", F.to_date("order_ts")) \
                          .join(dim_date, F.col("order_date") == dim_date.date, "left")
+        fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
-        # Stable surrogate key: hash of order_id + salt
+        # Stable surrogate key
         fact_df = fact_df.withColumn("order_sk",
             F.xxhash64(F.col("order_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
@@ -389,38 +425,30 @@ class GoldBuilder:
             "order_ts", "status", "currency", "subtotal", "tax", "shipping",
             "total", "line_item_count", "items_total", "_gold_ts"
         )
-
         logger.info(f"fact_orders: {fact_df.count()} records")
         return fact_df
 
     def build_fact_payments(self) -> DataFrame:
-        """Build fact_payments with point-in-time SCD2 joins."""
         logger.info("Building fact_payments...")
-
         payments_df = self.read_silver("payments")
         if payments_df.count() == 0:
-            logger.warning("No Silver payments data")
             return self.spark.createDataFrame([], self._get_fact_payments_schema())
 
         dim_customer = self.read_gold("dim_customer")
         dim_date = self.read_gold("dim_date")
 
-        # Point-in-time join to customer SCD2
         fact_df = payments_df.alias("p").join(
             dim_customer.alias("c"),
             (F.col("p.customer_id") == F.col("c.customer_id")) &
             (F.col("p.payment_ts") >= F.col("c.valid_from")) &
             ((F.col("c.valid_to").isNull()) | (F.col("p.payment_ts") < F.col("c.valid_to"))),
             "left"
-        ).select(
-            "p.*", F.col("c.customer_sk").alias("customer_sk")
-        )
+        ).select("p.*", F.coalesce(F.col("c.customer_sk"), F.lit(-1)).alias("customer_sk"))
 
-        # Join date dimension
         fact_df = fact_df.withColumn("payment_date", F.to_date("payment_ts")) \
                          .join(dim_date, F.col("payment_date") == dim_date.date, "left")
+        fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
-        # Stable surrogate key
         fact_df = fact_df.withColumn("payment_sk",
             F.xxhash64(F.col("payment_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
@@ -430,38 +458,30 @@ class GoldBuilder:
             "payment_ts", "amount", "currency", "method", "status",
             "processor", "processor_txn_id", "_gold_ts"
         )
-
         logger.info(f"fact_payments: {fact_df.count()} records")
         return fact_df
 
     def build_fact_refunds(self) -> DataFrame:
-        """Build fact_refunds with point-in-time SCD2 joins."""
         logger.info("Building fact_refunds...")
-
         refunds_df = self.read_silver("refunds")
         if refunds_df.count() == 0:
-            logger.warning("No Silver refunds data")
             return self.spark.createDataFrame([], self._get_fact_refunds_schema())
 
         dim_customer = self.read_gold("dim_customer")
         dim_date = self.read_gold("dim_date")
 
-        # Point-in-time join to customer SCD2
         fact_df = refunds_df.alias("r").join(
             dim_customer.alias("c"),
             (F.col("r.customer_id") == F.col("c.customer_id")) &
             (F.col("r.refund_ts") >= F.col("c.valid_from")) &
             ((F.col("c.valid_to").isNull()) | (F.col("r.refund_ts") < F.col("c.valid_to"))),
             "left"
-        ).select(
-            "r.*", F.col("c.customer_sk").alias("customer_sk")
-        )
+        ).select("r.*", F.coalesce(F.col("c.customer_sk"), F.lit(-1)).alias("customer_sk"))
 
-        # Join date dimension
         fact_df = fact_df.withColumn("refund_date", F.to_date("refund_ts")) \
                          .join(dim_date, F.col("refund_date") == dim_date.date, "left")
+        fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
-        # Stable surrogate key
         fact_df = fact_df.withColumn("refund_sk",
             F.xxhash64(F.col("refund_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
@@ -470,38 +490,30 @@ class GoldBuilder:
             "refund_sk", "refund_id", "order_id", "payment_id", "customer_sk", "date_key",
             "refund_ts", "amount", "currency", "status", "reason", "_gold_ts"
         )
-
         logger.info(f"fact_refunds: {fact_df.count()} records")
         return fact_df
 
     def build_fact_seller_verification(self) -> DataFrame:
-        """Build fact_seller_verification (verification events as fact)."""
         logger.info("Building fact_seller_verification...")
-
         ver_df = self.read_silver("seller_verification")
         if ver_df.count() == 0:
-            logger.warning("No Silver seller_verification data")
             return self.spark.createDataFrame([], self._get_fact_seller_verification_schema())
 
         dim_seller = self.read_gold("dim_seller")
         dim_date = self.read_gold("dim_date")
 
-        # Point-in-time join to seller SCD2
         fact_df = ver_df.alias("v").join(
             dim_seller.alias("s"),
             (F.col("v.seller_id") == F.col("s.seller_id")) &
             (F.col("v.verification_ts") >= F.col("s.valid_from")) &
             ((F.col("s.valid_to").isNull()) | (F.col("v.verification_ts") < F.col("s.valid_to"))),
             "left"
-        ).select(
-            "v.*", F.col("s.seller_sk").alias("seller_sk")
-        )
+        ).select("v.*", F.coalesce(F.col("s.seller_sk"), F.lit(-1)).alias("seller_sk"))
 
-        # Join date dimension
         fact_df = fact_df.withColumn("verification_date", F.to_date("verification_ts")) \
                          .join(dim_date, F.col("verification_date") == dim_date.date, "left")
+        fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
-        # Stable surrogate key
         fact_df = fact_df.withColumn("verification_sk",
             F.xxhash64(F.col("verification_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
@@ -510,16 +522,13 @@ class GoldBuilder:
             "verification_sk", "verification_id", "seller_id", "seller_sk", "date_key",
             "verification_ts", "stage", "documents", "notes", "_gold_ts"
         )
-
         logger.info(f"fact_seller_verification: {fact_df.count()} records")
         return fact_df
 
     def write_gold(self, df: DataFrame, table_name: str, mode: str = "overwrite") -> None:
-        """Write DataFrame to Gold Delta table."""
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/{table_name}"
-
         logger.info(f"Writing Gold {table_name} to {table_path} (mode={mode})")
         df.write.format("delta").mode(mode).option("mergeSchema", "true").save(table_path)
 
@@ -647,23 +656,11 @@ class GoldBuilder:
             StructField("_gold_ts", TimestampType(), True),
         ])
 
-    def _document_grain(self) -> Dict[str, str]:
-        """Return documented grain for each fact table."""
-        return {
-            "fact_orders": "One row per order (order_id) with point-in-time customer/seller SCD2 joins",
-            "fact_payments": "One row per payment transaction (payment_id) with point-in-time customer SCD2 join",
-            "fact_refunds": "One row per refund transaction (refund_id) with point-in-time customer SCD2 join",
-            "fact_seller_verification": "One row per seller verification event (verification_id) with point-in-time seller SCD2 join",
-        }
-
     def run(self) -> Dict:
-        """Run Gold build for all tables."""
         if not self.spark:
             self.create_spark_session()
 
         results = {}
-
-        # Build dimensions first
         logger.info("=== Building Dimensions ===")
         dim_date = self.build_dim_date()
         self.write_gold(dim_date, "dim_date")
@@ -678,7 +675,6 @@ class GoldBuilder:
         dim_product = self.build_dim_product()
         results["dim_product"] = dim_product.count()
 
-        # Build facts
         logger.info("=== Building Facts ===")
         fact_orders = self.build_fact_orders()
         self.write_gold(fact_orders, "fact_orders")
@@ -696,17 +692,14 @@ class GoldBuilder:
         self.write_gold(fact_seller_ver, "fact_seller_verification")
         results["fact_seller_verification"] = fact_seller_ver.count()
 
-        # Summary
         logger.info("=== Gold Build Summary ===")
         for table, count in results.items():
             logger.info(f"  {table}: {count} records")
-
         return results
 
 
 def main():
     builder = GoldBuilder()
-
     try:
         results = builder.run()
         empty = [t for t, c in results.items() if c == 0]
@@ -715,6 +708,33 @@ def main():
     except Exception as e:
         logger.error(f"Gold build failed: {e}", exc_info=True)
         sys.exit(1)
+
+
+def add_unknown_member(spark: SparkSession, path: str, schema: Dict, sk_name: str, key_col: str) -> None:
+    """Insert unknown member (-1) if not exists."""
+    from delta.tables import DeltaTable
+
+    if not DeltaTable.isDeltaTable(spark, path):
+        return
+
+    # Build unknown row
+    unknown_data = {sk_name: -1, key_col: "UNKNOWN"}
+    for field, dtype in schema.items():
+        if field not in [sk_name, key_col]:
+            unknown_data[field] = None
+
+    # Set SCD2 fields for unknown
+    unknown_data["valid_from"] = "1900-01-01 00:00:00"
+    unknown_data["valid_to"] = None
+    unknown_data["is_current"] = True
+
+    unknown_df = spark.createDataFrame([unknown_data])
+
+    target = DeltaTable.forPath(spark, path)
+    target.alias("t").merge(
+        unknown_df.alias("s"),
+        f"t.{sk_name} = s.{sk_name}"
+    ).whenNotMatchedInsertAll().execute()
 
 
 if __name__ == "__main__":

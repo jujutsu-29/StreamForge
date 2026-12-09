@@ -269,6 +269,7 @@ def main():
     parser = argparse.ArgumentParser(description="StreamForge Bronze Ingestion")
     parser.add_argument("--topics", nargs="+", help="Specific topics to process (default: all)")
     parser.add_argument("--once", action="store_true", help="Run once and exit (for testing)")
+    parser.add_argument("--wait-for-data", action="store_true", help="Wait for all data to be processed (for testing)")
 
     args = parser.parse_args()
 
@@ -277,10 +278,31 @@ def main():
     try:
         ingestion.start_streaming()
 
-        if args.once:
-            # For testing: process one micro-batch and exit
+        if args.once or args.wait_for_data:
+            # For testing: wait for all data to be processed
             import time
-            time.sleep(60)
+            # Wait for all streams to process all available data
+            max_wait = 300  # 5 minutes max
+            start_time = time.time()
+            while time.time() - start_time < max_wait:
+                # Check if all streams have no more data to process
+                all_idle = True
+                for topic, query in ingestion.queries.items():
+                    if query.isActive:
+                        recent_progress = query.recentProgress
+                        if recent_progress and len(recent_progress) > 0:
+                            last_progress = recent_progress[-1]
+                            if last_progress.numInputRows > 0:
+                                all_idle = False
+                                break
+                        else:
+                            # No recent progress yet, check if query is still initializing
+                            all_idle = False
+                            break
+                if all_idle:
+                    logger.info("All streams have processed all available data")
+                    break
+                time.sleep(5)
             ingestion.stop_all()
         else:
             ingestion.await_termination()

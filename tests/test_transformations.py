@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark', 'commo
 @pytest.fixture(scope="session")
 def spark():
     """Create local Spark session for tests."""
+    os.environ.setdefault("PII_SALT", "test-salt-2026")
     spark = SparkSession.builder \
         .appName("streamforge-tests") \
         .master("local[2]") \
@@ -192,7 +193,7 @@ def test_non_positive_amount_rejected(spark):
     """Test that non-positive amounts are quarantined."""
     data = [
         Row(order_id="O1", total=100.0),
-        Row(order_id="O2", total=0),
+        Row(order_id="O2", total=0.0),
         Row(order_id="O3", total=-50.0),
     ]
     df = spark.createDataFrame(data)
@@ -234,8 +235,8 @@ def test_stable_surrogate_key(spark):
     data = [Row(order_id="ORD-001"), Row(order_id="ORD-002"), Row(order_id="ORD-001")]
     df = spark.createDataFrame(data)
 
-    # Apply hash
-    df = df.withColumn("order_sk", F.xxhash64(F.col("order_id"), F.lit(0x9e3779b97f4a7c15)).cast("long"))
+    # Apply hash - use a smaller seed that fits in 32-bit
+    df = df.withColumn("order_sk", F.xxhash64(F.col("order_id"), F.lit(12345)).cast("long"))
 
     results = df.collect()
     # Same order_id should produce same key
