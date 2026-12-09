@@ -52,8 +52,8 @@ class SilverReconciliation:
             'seller_verification': ['verification_id'],
         }
 
-        # Tolerance for delta (percentage)
-        self.tolerance_pct = 0.05  # 5% tolerance
+        # Tolerance for delta (percentage) - documented per pipeline
+        self.tolerance_pct = 0.05  # 5% tolerance (documented: source->bronze->silver delta must be <= 5%)
 
     def create_spark_session(self) -> SparkSession:
         """Create Spark session with Delta Lake and S3 support."""
@@ -188,7 +188,13 @@ class SilverReconciliation:
 
     def verify_full_pipeline(self, topic: str, source_count: int, bronze_df: DataFrame,
                               silver_df: DataFrame, gold_df: DataFrame, quarantine_df: DataFrame) -> Dict:
-        """Verify full pipeline: source -> bronze -> silver -> gold + quarantine."""
+        """Verify full pipeline: source -> bronze -> silver -> gold + quarantine.
+
+        Documented tolerances (5%):
+        - source -> bronze: <= 5% (producer losses)
+        - bronze -> silver: <= 5% (deduplication + quarantine losses)
+        - silver -> gold: approximate (joins, SCD2 filtering)
+        """
         bronze_count = bronze_df.count()
         silver_count = silver_df.count()
         gold_count = gold_df.count()
@@ -199,7 +205,7 @@ class SilverReconciliation:
         silver_delta = bronze_count - silver_count - quarantine_count
         gold_delta = silver_count - gold_count  # Approximate
 
-        # Tolerance check (5% by default)
+        # Tolerance check (5% by default) - documented
         max_delta = int(source_count * self.tolerance_pct)
 
         bronze_ok = abs(bronze_delta) <= max_delta

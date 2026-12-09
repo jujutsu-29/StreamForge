@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
+from airflow.models import Variable
 from airflow.utils.task_group import TaskGroup
 
 default_args = {
@@ -32,10 +33,34 @@ dag = DAG(
 )
 
 # ============================================================
-# Task Definitions
+# Task: Fail once then succeed (for retry testing)
 # ============================================================
+def fail_once_then_succeed(**context):
+    """Task that fails on first attempt, succeeds on retry.
+    Controlled by Airflow Variable 'fail_once_counter'.
+    """
+    try:
+        counter = int(Variable.get("fail_once_counter", default_var=0))
+    except:
+        counter = 0
 
+    if counter == 0:
+        Variable.set("fail_once_counter", "1")
+        raise Exception("Deliberate failure on first attempt - will retry")
+    else:
+        Variable.set("fail_once_counter", "0")
+        print("Success on retry!")
+        return "Task succeeded after retry"
+
+fail_retry_test = PythonOperator(
+    task_id='fail_retry_test',
+    python_callable=fail_once_then_succeed,
+    dag=dag,
+)
+
+# ============================================================
 # Silver Layer Tasks
+# ============================================================
 silver_build = BashOperator(
     task_id='silver_build',
     bash_command=(
@@ -132,9 +157,13 @@ pii_hash = BashOperator(
 # Task Dependencies
 # ============================================================
 
+# Main pipeline
 silver_build >> silver_quarantine >> silver_recon >> gold_build
 gold_build >> gold_sc2_test
 gold_build >> pii_hash
+
+# Retry test task (runs after silver_build to demonstrate retries)
+silver_build >> fail_retry_test
 
 # Idempotent rerun verification (runs after success)
 silver_rerun = BashOperator(

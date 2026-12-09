@@ -4,6 +4,7 @@ StreamForge Silver Layer Build - Bronze to Silver with MERGE Upserts
 Deduplicates by business key (latest event time), idempotent MERGE into Silver.
 Handles late data: older events never overwrite newer ones.
 Supports incremental processing via pipeline_watermarks table.
+Handles soft deletes + deleted-then-reinserted keys.
 """
 
 import os
@@ -13,7 +14,7 @@ from typing import Dict, List, Optional
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, LongType, StructType, StructField
+from pyspark.sql.types import TimestampType, StringType, LongType, StructType, StructField, BooleanType
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -63,6 +64,9 @@ class SilverBuilder:
             'refunds': 'updated_at',
             'seller_verification': 'updated_at',
         }
+
+        # Deleted flag column in Bronze
+        self.deleted_flag_col = '_is_deleted'
 
     def create_spark_session(self) -> SparkSession:
         """Create Spark session with Delta Lake and S3 support."""
@@ -155,7 +159,11 @@ class SilverBuilder:
         logger.info(f"Updated watermark for {topic} to {max_event_time}")
 
     def deduplicate(self, df: DataFrame, topic: str) -> DataFrame:
-        """Deduplicate by business key, keeping latest event time (tie-break on offset)."""
+        """Deduplicate by business key, keeping latest event time (tie-break on offset).
+
+        Handles deleted-then-reinserted: if a key was deleted (_is_deleted=true) and
+        later reinserted (_is_deleted=false with newer event_time), the reinsertion wins.
+        """
         keys = self.business_keys.get(topic, [])
         event_time = self.event_time_cols.get(topic, 'updated_at')
 
@@ -166,8 +174,11 @@ class SilverBuilder:
         logger.info(f"Deduplicating {topic} on keys={keys}, event_time={event_time}")
 
         from pyspark.sql import Window
-        # Tie-break on _kafka_offset (desc) for same event_time
-        order_cols = [F.col(event_time).desc()]
+        # Tie-break: prefer non-deleted, then latest event_time, then highest offset
+        order_cols = []
+        if self.deleted_flag_col in df.columns:
+            order_cols.append(F.col(self.deleted_flag_col).asc())  # False (0) before True (1) - non-deleted wins
+        order_cols.append(F.col(event_time).desc())
         if '_kafka_offset' in df.columns:
             order_cols.append(F.col('_kafka_offset').desc())
 
@@ -196,6 +207,10 @@ class SilverBuilder:
 
         Condition: WHEN MATCHED AND source.updated_at >= target.updated_at THEN UPDATE
         This ensures older data never overwrites newer data.
+
+        Soft delete handling:
+        - If source has _is_deleted=true, set target.is_active=false, deleted_at=source.updated_at
+        - If source has _is_deleted=false and target was deleted, set is_active=true, reinserted_at=source.updated_at
         """
         from delta.tables import DeltaTable
 
@@ -221,19 +236,43 @@ class SilverBuilder:
             # Build merge condition
             merge_condition = " AND ".join([f"target.{k} = source.{k}" for k in keys])
 
+            # Build update set with soft delete logic
+            update_set = {}
+            for c in df.columns:
+                if c in keys:
+                    continue
+                if c == self.deleted_flag_col:
+                    # Handle soft delete flag
+                    update_set["is_active"] = F.when(F.col(f"source.{c}") == True, F.lit(False)).otherwise(F.lit(True))
+                    update_set["deleted_at"] = F.when(F.col(f"source.{c}") == True, F.col(f"source.{event_time}")).otherwise(F.col("target.deleted_at"))
+                    update_set["reinserted_at"] = F.when(
+                        (F.col(f"source.{c}") == False) & (F.col("target.is_active") == False),
+                        F.col(f"source.{event_time}")
+                    ).otherwise(F.col("target.reinserted_at"))
+                else:
+                    update_set[c] = f"source.{c}"
+
             # MERGE: only update if source is newer or equal (late data protection)
-            # When matched and source is older, do nothing (keep target)
+            # Soft delete takes precedence: if source is deleted, always apply
+            delete_condition = f"source.{self.deleted_flag_col} == true"
+            update_condition = f"({delete_condition}) OR (source.{event_time} >= target.{event_time})"
+
             silver_table.alias("target").merge(
                 df.alias("source"),
                 merge_condition
             ).whenMatchedUpdate(
-                condition=f"source.{event_time} >= target.{event_time}",
-                set={c: f"source.{c}" for c in df.columns if c not in keys}
+                condition=update_condition,
+                set=update_set
             ).whenNotMatchedInsertAll().execute()
 
-            logger.info(f"MERGE completed for {topic} (late data protected)")
+            logger.info(f"MERGE completed for {topic} (late data protected, soft deletes handled)")
         else:
             # First run or full refresh - create/overwrite table
+            # Add Silver-specific columns for soft delete tracking
+            if self.deleted_flag_col in df.columns:
+                df = df.withColumn("is_active", F.when(F.col(self.deleted_flag_col) == True, F.lit(False)).otherwise(F.lit(True))) \
+                       .withColumn("deleted_at", F.when(F.col(self.deleted_flag_col) == True, F.col(event_time)).otherwise(F.lit(None).cast(TimestampType()))) \
+                       .withColumn("reinserted_at", F.lit(None).cast(TimestampType()))
             df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
             logger.info(f"Created new Silver table for {topic}")
 

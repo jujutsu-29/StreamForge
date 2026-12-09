@@ -11,7 +11,7 @@ PROJECT_NAME := streamforge
         stream-start stream-kill stream-restart stream-reconcile \
         silver-build silver-quarantine silver-recon silver-rerun \
         gold-build gold-sc2-test gold-late-test \
-        pii-scan \
+        pii-scan contracts-check \
         airflow-up dag-test dag-fail-recover \
         aws-deploy gold-export athena-query emr-serverless cloud-down \
         ci-local docs-build verify-all
@@ -33,7 +33,7 @@ help:
 	@echo "  M3: make stream-start, make stream-kill, make stream-restart, make stream-reconcile"
 	@echo "  M4: make silver-build, make silver-quarantine, make silver-recon, make silver-rerun"
 	@echo "  M5: make gold-build, make gold-sc2-test, make gold-late-test"
-	@echo "  M5b: make pii-scan"
+	@echo "  M5b: make pii-scan, make contracts-check"
 	@echo "  M6: make airflow-up, make dag-test, make dag-fail-recover"
 	@echo "  M7: make aws-deploy, make gold-export, make athena-query, make emr-serverless, make cloud-down"
 	@echo "  M11: make ci-local, make docs-build, make verify-all"
@@ -138,13 +138,14 @@ stream-restart:
 	@make stream-start
 
 stream-reconcile:
-	@echo "Running source-to-sink reconciliation..."
+	@echo "Running Kafka end offsets vs Bronze reconciliation..."
 	docker run --rm --network streamforge_streamforge-network \
 		-v $(PWD)/spark:/opt/spark-apps \
 		-v $(PWD)/data:/opt/data \
 		-v $(PWD)/spark/ivy2:/root/.ivy2 \
+		-v $(PWD)/kafka:/app/kafka \
 		python:3.11-slim \
-		/bin/bash -c "pip install delta-spark==3.2.0 pyspark==3.5.0 boto3==1.34.0 -q && cd /opt/spark-apps && python streaming/reconcile_bronze.py"
+		/bin/bash -c "pip install delta-spark==3.2.0 pyspark==3.5.0 boto3==1.34.0 kafka-python==2.0.2 -q && cd /opt/spark-apps && python streaming/reconcile_bronze.py"
 
 # ============================================================
 # M4: Silver and Data Quality
@@ -218,6 +219,16 @@ pii-scan:
 		spark:3.5.0 \
 		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/pii_hash.py"
 
+contracts-check:
+	@echo "Validating data contracts..."
+	docker run --rm --network streamforge_streamforge-network \
+		-v $(PWD)/spark:/opt/spark-apps \
+		-v $(PWD)/data:/opt/data \
+		-v $(PWD)/spark/ivy2:/root/.ivy2 \
+		-v $(PWD)/contracts:/app/contracts \
+		spark:3.5.0 \
+		/bin/bash -c "pip install pyyaml -q && cd /opt/spark-apps && python /app/contracts/validator.py --contracts-dir /app/contracts"
+
 # ============================================================
 # M6: Airflow Orchestration
 # ============================================================
@@ -287,7 +298,9 @@ ci-local:
 	@pip install ruff==0.4.0 && ruff check .
 	@echo "2. Unit tests..."
 	@pip install pytest==8.0.0 && pytest tests/ -v
-	@echo "3. Small-scale pipeline test..."
+	@echo "3. Contract check..."
+	@make contracts-check
+	@echo "4. Small-scale pipeline test..."
 	@make generate && make kafka-topics && make kafka-produce && make stream-start && sleep 30 && make stream-kill && make silver-build
 
 docs-build:

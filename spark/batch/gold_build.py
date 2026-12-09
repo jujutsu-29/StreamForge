@@ -647,6 +647,15 @@ class GoldBuilder:
             StructField("_gold_ts", TimestampType(), True),
         ])
 
+    def _document_grain(self) -> Dict[str, str]:
+        """Return documented grain for each fact table."""
+        return {
+            "fact_orders": "One row per order (order_id) with point-in-time customer/seller SCD2 joins",
+            "fact_payments": "One row per payment transaction (payment_id) with point-in-time customer SCD2 join",
+            "fact_refunds": "One row per refund transaction (refund_id) with point-in-time customer SCD2 join",
+            "fact_seller_verification": "One row per seller verification event (verification_id) with point-in-time seller SCD2 join",
+        }
+
     def run(self) -> Dict:
         """Run Gold build for all tables."""
         if not self.spark:

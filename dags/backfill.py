@@ -162,8 +162,31 @@ gold_build = BashOperator(
 )
 
 # ============================================================
+# Idempotent rerun verification (runs after success)
+# ============================================================
+silver_rerun = BashOperator(
+    task_id='silver_rerun',
+    bash_command=(
+        'docker run --rm --network streamforge_streamforge-network '
+        '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
+        '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
+        'spark:3.5.0 '
+        '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
+        '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
+        '--repositories https://repo1.maven.org/maven2 batch/silver_build.py --full-refresh && '
+        'cd /opt/spark-apps && /opt/spark/bin/spark-submit '
+        '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
+        '--repositories https://repo1.maven.org/maven2 batch/silver_recon.py"'
+    ),
+    trigger_rule='all_success',
+    dag=dag,
+)
+
+# ============================================================
 # Task Dependencies
 # ============================================================
 
 validate_params >> generate_backfill >> produce_backfill >> silver_build
 silver_build >> silver_quarantine >> silver_recon >> gold_build
+silver_recon >> silver_rerun

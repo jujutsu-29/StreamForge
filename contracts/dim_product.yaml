@@ -1,0 +1,50 @@
+table: dim_product
+owner: data-engineering
+description: "Product dimension (SCD1)"
+pii_fields: []
+columns:
+  - name: product_sk
+    type: BIGINT
+    nullable: false
+    description: "Surrogate key (xxhash64 of product_id + salt)"
+  - name: product_id
+    type: STRING
+    nullable: false
+    description: "Business key"
+  - name: seller_id
+    type: STRING
+    nullable: true
+  - name: name
+    type: STRING
+    nullable: true
+  - name: description
+    type: STRING
+    nullable: true
+  - name: category
+    type: STRING
+    nullable: true
+  - name: subcategory
+    type: STRING
+    nullable: true
+  - name: brand
+    type: STRING
+    nullable: true
+  - name: price
+    type: DOUBLE
+    nullable: true
+  - name: cost
+    type: DOUBLE
+    nullable: true
+  - name: currency
+    type: STRING
+    nullable: true
+  - name: weight_kg
+    type: DOUBLE
+    nullable: true
+  - name: dimensions_cm
+    type: STRING
+    nullable: true
+  - name: _gold_ts
+    type: TIMESTAMP
+    nullable: true
+    description: "Gold layer processing timestamp"
