@@ -72,4 +72,5 @@ volumes:
 
 networks:
   streamforge-network:
-    driver: bridge
+    external: true
+    name: streamforge_streamforge-network

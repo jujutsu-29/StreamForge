@@ -32,8 +32,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Salt for SHA-256 hashing (in production, use secret manager)
-PII_SALT = "streamforge-pii-salt-2026"
+# Salt for SHA-256 hashing - MUST be set via environment variable
+PII_SALT = os.getenv("PII_SALT")
+if not PII_SALT:
+    raise ValueError("PII_SALT environment variable must be set. Example: export PII_SALT='your-salt-here'")
 
 
 def hash_pii(value: str, salt: str = PII_SALT) -> str:

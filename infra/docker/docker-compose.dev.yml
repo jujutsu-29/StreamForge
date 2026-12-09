@@ -1,0 +1,178 @@
+version: '3.8'
+
+services:
+  # ============================================================
+  # Kafka (KRaft mode - single broker for development)
+  # ============================================================
+  kafka:
+    image: confluentinc/cp-kafka:7.7.0
+    hostname: kafka
+    container_name: streamforge-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+      KAFKA_NUM_PARTITIONS: 6
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/etc/confluent/docker/healthcheck.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # Schema Registry (optional but useful for JSON schema validation)
+  # ============================================================
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.7.0
+    hostname: schema-registry
+    container_name: streamforge-schema-registry
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: 'kafka:9092'
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # LocalStack (S3-compatible object store via LocalStack)
+  # ============================================================
+  localstack:
+    image: localstack/localstack:latest
+    hostname: localstack
+    container_name: streamforge-localstack
+    environment:
+      SERVICES: s3
+      DEBUG: 1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "4566:4566"
+    volumes:
+      - localstack_data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # Create S3 buckets on startup
+  # ============================================================
+  s3-setup:
+    image: localstack/localstack:latest
+    depends_on:
+      - localstack
+    entrypoint: >
+      /bin/sh -c "
+      until curl -sf http://localstack:4566/_localstack/health >/dev/null 2>&1; do echo '...waiting for localstack...' && sleep 1; done;
+      awslocal s3 mb s3://bronze --region us-east-1;
+      awslocal s3 mb s3://silver --region us-east-1;
+      awslocal s3 mb s3://gold --region us-east-1;
+      awslocal s3 mb s3://quarantine --region us-east-1;
+      awslocal s3 mb s3://checkpoints --region us-east-1;
+            echo 'Buckets created successfully';
+      "
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # Postgres for Airflow metadata
+  # ============================================================
+  postgres:
+    image: postgres:15-alpine
+    hostname: postgres
+    container_name: streamforge-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - streamforge-network
+
+  
+  # ============================================================
+  # Spark Master (for local Spark jobs)
+  # ============================================================
+  spark-master:
+    image: spark:3.5.0
+    hostname: spark-master
+    container_name: streamforge-spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: 7077
+      SPARK_MASTER_WEBUI_PORT: 8080
+    ports:
+      - "8082:8080"
+      - "7077:7077"
+    volumes:
+      - ./spark:/opt/spark-apps
+      - spark_data:/tmp/spark
+    networks:
+      - streamforge-network
+
+  # ============================================================
+  # Spark Worker (for local Spark jobs)
+  # ============================================================
+  spark-worker:
+    image: spark:3.5.0
+    hostname: spark-worker
+    container_name: streamforge-spark-worker
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      SPARK_WORKER_MEMORY: 4G
+      SPARK_WORKER_CORES: 4
+      SPARK_WORKER_WEBUI_PORT: 8081
+    depends_on:
+      - spark-master
+    ports:
+      - "8083:8081"
+    volumes:
+      - ./spark:/opt/spark-apps
+      - spark_data:/tmp/spark
+    networks:
+      - streamforge-network
+
+volumes:
+  kafka_data:
+  localstack_data:
+  postgres_data:
+  spark_data:
+
+networks:
+  streamforge-network:
+    driver: bridge

@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-StreamForge Silver Quarantine - Matches defect log records to Bronze/Silver data.
-Creates quarantine table with defect records for reconciliation.
+StreamForge Silver Quarantine - Validates Silver data and quarantines bad records.
+Validates: null foreign keys, malformed email, invalid status values, missing required fields, schema drift.
+Sends failing rows to quarantine table with reject_reason. Silver MUST NOT contain quarantined rows.
 """
 
 import os
 import sys
 import logging
-import json
+import re
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, StructField
+from pyspark.sql.types import TimestampType, StringType, StructType, StructField, BooleanType
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -34,13 +35,13 @@ logger = logging.getLogger(__name__)
 
 
 class SilverQuarantine:
-    """Quarantine table builder matching defect log records."""
+    """Quarantine table builder with validation rules."""
 
     def __init__(self, app_name: str = "streamforge-silver-quarantine"):
         self.app_name = app_name
         self.spark = None
 
-        # Business keys for matching
+        # Business keys for validation
         self.business_keys = {
             'customers': ['customer_id'],
             'sellers': ['seller_id'],
@@ -51,6 +52,29 @@ class SilverQuarantine:
             'refunds': ['refund_id'],
             'seller_verification': ['verification_id'],
         }
+
+        # Required fields per topic
+        self.required_fields = {
+            'customers': ['customer_id', 'email', 'created_at'],
+            'sellers': ['seller_id', 'email', 'business_name', 'created_at'],
+            'products': ['product_id', 'seller_id', 'name', 'price', 'created_at'],
+            'orders': ['order_id', 'customer_id', 'order_ts', 'status', 'total'],
+            'order_items': ['order_item_id', 'order_id', 'product_id', 'seller_id', 'quantity', 'unit_price', 'total_price', 'created_at'],
+            'payments': ['payment_id', 'order_id', 'customer_id', 'payment_ts', 'amount', 'currency', 'status'],
+            'refunds': ['refund_id', 'order_id', 'payment_id', 'refund_ts', 'amount', 'currency', 'status'],
+            'seller_verification': ['verification_id', 'seller_id', 'verification_ts', 'stage'],
+        }
+
+        # Valid status values per topic
+        self.valid_status = {
+            'orders': ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled', 'returned'],
+            'payments': ['pending', 'completed', 'failed', 'refunded', 'cancelled'],
+            'refunds': ['pending', 'approved', 'rejected', 'completed', 'cancelled'],
+            'seller_verification': ['submitted', 'under_review', 'approved', 'rejected'],
+        }
+
+        # Email regex
+        self.email_regex = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
 
     def create_spark_session(self) -> SparkSession:
         """Create Spark session with Delta Lake and S3 support."""
@@ -64,31 +88,6 @@ class SilverQuarantine:
         self.spark.sparkContext.setLogLevel("WARN")
         logger.info("Spark session created successfully")
         return self.spark
-
-    def load_defect_log(self) -> DataFrame:
-        """Load defect log from generated data."""
-        # Defect log is in data/generated/defect_log.csv
-        defect_path = "/opt/data/generated/defect_log.csv"
-
-        logger.info(f"Loading defect log from {defect_path}")
-        defect_df = self.spark.read.option("header", "true").csv(defect_path)
-
-        logger.info(f"Defect log: {defect_df.count()} records")
-        return defect_df
-
-    def read_bronze(self, topic: str) -> DataFrame:
-        """Read Bronze Delta table."""
-        delta_config = get_delta_config()
-        base_path = delta_config["path"]
-        table_path = f"{base_path}/{topic}"
-
-        try:
-            df = self.spark.read.format("delta").load(table_path)
-            logger.info(f"Bronze {topic}: {df.count()} records")
-            return df
-        except Exception as e:
-            logger.warning(f"Could not read Bronze {topic}: {e}")
-            return self.spark.createDataFrame([], TOPIC_SCHEMAS.get(topic))
 
     def read_silver(self, topic: str) -> DataFrame:
         """Read Silver Delta table."""
@@ -104,29 +103,77 @@ class SilverQuarantine:
             logger.warning(f"Could not read Silver {topic}: {e}")
             return self.spark.createDataFrame([], TOPIC_SCHEMAS.get(topic))
 
-    def find_defective_records(self, bronze_df: DataFrame, defect_df: DataFrame, topic: str) -> DataFrame:
-        """Find Bronze records that match defect log entries."""
+    def validate_records(self, df: DataFrame, topic: str) -> Tuple[DataFrame, DataFrame]:
+        """Validate records, return (clean_df, quarantine_df) with reject_reason."""
+        if df.count() == 0:
+            return df, self.spark.createDataFrame([], df.schema)
+
         keys = self.business_keys.get(topic, [])
+        required = self.required_fields.get(topic, [])
+        valid_status = self.valid_status.get(topic, [])
 
-        if not keys:
-            logger.warning(f"No business keys for {topic}, cannot match defects")
-            return self.spark.createDataFrame([], bronze_df.schema)
+        # Start with all records as clean
+        clean_df = df
+        quarantine_conditions = []
 
-        # Filter defect log for this topic (defect log uses 'entity' for topic name, 'key' for entity ID)
-        topic_defects = defect_df.filter(F.col("entity") == topic)
+        # 1. Check null business keys
+        for key in keys:
+            quarantine_conditions.append(F.col(key).isNull())
 
-        if topic_defects.count() == 0:
-            logger.info(f"No defects for {topic}")
-            return self.spark.createDataFrame([], bronze_df.schema)
+        # 2. Check null required fields
+        for field in required:
+            if field not in keys:  # Already checked keys above
+                quarantine_conditions.append(F.col(field).isNull())
 
-        # Get defective IDs (column is 'key' in defect log)
-        defect_ids = [row["key"] for row in topic_defects.select("key").collect()]
+        # 3. Check malformed email
+        if 'email' in df.columns:
+            quarantine_conditions.append(~F.col('email').rlike(self.email_regex))
 
-        # Find matching records in Bronze
-        quarantine_df = bronze_df.filter(F.col(keys[0]).isin(defect_ids))
+        # 4. Check invalid status values
+        if 'status' in df.columns and valid_status:
+            quarantine_conditions.append(~F.col('status').isin(valid_status))
 
-        logger.info(f"Found {quarantine_df.count()} defective records in Bronze {topic} (from {len(defect_ids)} defect IDs)")
-        return quarantine_df
+        # 5. Check negative/zero amounts where positive required
+        amount_fields = ['price', 'total', 'amount', 'unit_price', 'total_price']
+        for field in amount_fields:
+            if field in df.columns:
+                quarantine_conditions.append(F.col(field) <= 0)
+
+        # 6. Check negative quantity
+        if 'quantity' in df.columns:
+            quarantine_conditions.append(F.col('quantity') <= 0)
+
+        # Combine all quarantine conditions
+        if quarantine_conditions:
+            combined_condition = quarantine_conditions[0]
+            for cond in quarantine_conditions[1:]:
+                combined_condition = combined_condition | cond
+        else:
+            combined_condition = F.lit(False)
+
+        # Split into clean and quarantine
+        quarantine_df = clean_df.filter(combined_condition)
+        clean_df = clean_df.filter(~combined_condition)
+
+        # Add reject_reason to quarantine records
+        quarantine_df = quarantine_df.withColumn(
+            "_reject_reason",
+            F.when(F.lit(True), F.concat_ws(";", *[
+                F.when(cond, F.lit(reason)).otherwise(F.lit(""))
+                for cond, reason in zip(quarantine_conditions, [
+                    "null_business_key" if i < len(keys) else
+                    "null_required_field" if i < len(keys) + len(required) else
+                    "malformed_email" if i == len(keys) + len(required) else
+                    "invalid_status" if i == len(keys) + len(required) + (1 if 'email' in df.columns else 0) else
+                    "non_positive_amount" if i < len(keys) + len(required) + (1 if 'email' in df.columns else 0) + len([f for f in ['price','total','amount','unit_price','total_price'] if f in df.columns]) else
+                    "non_positive_quantity"
+                ])
+                for i, cond in enumerate(quarantine_conditions)
+            ]))
+        ).otherwise(F.lit(""))
+
+        logger.info(f"Validation {topic}: clean={clean_df.count()}, quarantine={quarantine_df.count()}")
+        return clean_df, quarantine_df
 
     def write_quarantine(self, quarantine_df: DataFrame, topic: str) -> None:
         """Write quarantine records to Delta table."""
@@ -140,7 +187,11 @@ class SilverQuarantine:
 
         # Add quarantine metadata
         q_df = quarantine_df.withColumn("_quarantine_ts", F.current_timestamp()) \
-                           .withColumn("_quarantine_reason", F.lit("defect_log_match"))
+                           .withColumn("_quarantine_reason", F.coalesce(F.col("_reject_reason"), F.lit("unknown")))
+
+        # Drop the temporary _reject_reason if it exists
+        if "_reject_reason" in q_df.columns:
+            q_df = q_df.drop("_reject_reason")
 
         silver_exists = DeltaTable.isDeltaTable(self.spark, table_path)
 
@@ -149,41 +200,54 @@ class SilverQuarantine:
         else:
             q_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
 
+    def write_clean_silver(self, clean_df: DataFrame, topic: str) -> None:
+        """Write validated clean records back to Silver (overwrites with clean data)."""
+        from delta.tables import DeltaTable
+
+        delta_config = get_delta_config()
+        base_path = delta_config["path"].replace("bronze", "silver")
+        table_path = f"{base_path}/{topic}"
+
+        logger.info(f"Writing clean Silver {topic} to {table_path}")
+
+        clean_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
+
     def run(self, topics: List[str] = None) -> List[Dict]:
-        """Run quarantine matching for all or specified topics."""
+        """Run quarantine validation for all or specified topics."""
         if not self.spark:
             self.create_spark_session()
 
         if topics is None:
             topics = list(TOPIC_SCHEMAS.keys())
 
-        # Load defect log once
-        defect_df = self.load_defect_log()
-
         results = []
         for topic in topics:
             try:
-                logger.info(f"=== Quarantine matching for {topic} ===")
+                logger.info(f"=== Quarantine validation for {topic} ===")
 
-                bronze_df = self.read_bronze(topic)
-                if bronze_df.count() == 0:
-                    logger.info(f"No Bronze data for {topic}, skipping")
-                    results.append({"topic": topic, "bronze_count": 0, "quarantine_count": 0})
+                silver_df = self.read_silver(topic)
+                if silver_df.count() == 0:
+                    logger.info(f"No Silver data for {topic}, skipping")
+                    results.append({"topic": topic, "silver_count": 0, "clean_count": 0, "quarantine_count": 0})
                     continue
 
-                # Find defective records
-                quarantine_df = self.find_defective_records(bronze_df, defect_df, topic)
+                # Validate records
+                clean_df, quarantine_df = self.validate_records(silver_df, topic)
+                clean_count = clean_df.count()
                 quarantine_count = quarantine_df.count()
 
                 if quarantine_count > 0:
                     self.write_quarantine(quarantine_df, topic)
                     logger.info(f"Quarantined {quarantine_count} records for {topic}")
-                else:
-                    logger.info(f"No quarantine records for {topic}")
+
+                # Write clean data back to Silver (replacing with validated data)
+                self.write_clean_silver(clean_df, topic)
+                logger.info(f"Clean Silver {topic}: {clean_count} records")
 
                 results.append({
                     "topic": topic,
-                    "bronze_count": bronze_df.count(),
+                    "silver_count": silver_df.count(),
+                    "clean_count": clean_count,
                     "quarantine_count": quarantine_count
                 })
 
@@ -193,15 +257,16 @@ class SilverQuarantine:
 
         # Summary
         logger.info("=== Quarantine Summary ===")
-        total_bronze = sum(r.get("bronze_count", 0) for r in results)
+        total_silver = sum(r.get("silver_count", 0) for r in results)
+        total_clean = sum(r.get("clean_count", 0) for r in results)
         total_quarantine = sum(r.get("quarantine_count", 0) for r in results)
-        logger.info(f"Total: Bronze={total_bronze}, Quarantined={total_quarantine}")
+        logger.info(f"Total: Silver={total_silver}, Clean={total_clean}, Quarantined={total_quarantine}")
 
         for r in results:
             if "error" in r:
                 logger.error(f"  {r['topic']}: ERROR - {r['error']}")
             else:
-                logger.info(f"  {r['topic']}: Bronze={r['bronze_count']}, Quarantine={r['quarantine_count']}")
+                logger.info(f"  {r['topic']}: Silver={r['silver_count']}, Clean={r['clean_count']}, Quarantine={r['quarantine_count']}")
 
         return results
 

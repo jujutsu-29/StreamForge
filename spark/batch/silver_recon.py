@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-StreamForge Silver Reconciliation - Bronze to Silver verification.
-Compares Bronze and Silver counts, validates deduplication logic.
+StreamForge Silver Reconciliation - Full pipeline verification per run.
+Compares: source (generated CSV) -> Bronze -> Silver -> Gold -> Quarantine.
+Exits non-zero if delta is outside documented tolerance.
 """
 
 import os
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 class SilverReconciliation:
-    """Reconciliation between Bronze and Silver layers."""
+    """Full pipeline reconciliation per run."""
 
     def __init__(self, app_name: str = "streamforge-silver-recon"):
         self.app_name = app_name
@@ -51,6 +52,9 @@ class SilverReconciliation:
             'seller_verification': ['verification_id'],
         }
 
+        # Tolerance for delta (percentage)
+        self.tolerance_pct = 0.05  # 5% tolerance
+
     def create_spark_session(self) -> SparkSession:
         """Create Spark session with Delta Lake and S3 support."""
         s3_config = get_s3_config()
@@ -63,6 +67,21 @@ class SilverReconciliation:
         self.spark.sparkContext.setLogLevel("WARN")
         logger.info("Spark session created successfully")
         return self.spark
+
+    def read_source(self, topic: str) -> int:
+        """Read generated CSV count for source."""
+        csv_path = f"/opt/data/generated/{topic}.csv"
+        if topic == 'seller_verification':
+            csv_path = f"/opt/data/generated/seller_verifications.csv"
+
+        try:
+            df = self.spark.read.option("header", "true").csv(csv_path)
+            count = df.count()
+            logger.info(f"Source {topic}: {count} records")
+            return count
+        except Exception as e:
+            logger.warning(f"Could not read source {topic}: {e}")
+            return 0
 
     def read_bronze(self, topic: str) -> DataFrame:
         """Read Bronze Delta table."""
@@ -91,6 +110,20 @@ class SilverReconciliation:
         except Exception as e:
             logger.warning(f"Could not read Silver {topic}: {e}")
             return self.spark.createDataFrame([], TOPIC_SCHEMAS.get(topic))
+
+    def read_gold(self, table_name: str) -> DataFrame:
+        """Read Gold Delta table."""
+        delta_config = get_delta_config()
+        base_path = delta_config["path"].replace("bronze", "gold")
+        table_path = f"{base_path}/{table_name}"
+
+        try:
+            df = self.spark.read.format("delta").load(table_path)
+            logger.info(f"Gold {table_name}: {df.count()} records")
+            return df
+        except Exception as e:
+            logger.warning(f"Could not read Gold {table_name}: {e}")
+            return self.spark.createDataFrame([], [])
 
     def read_quarantine(self, topic: str) -> DataFrame:
         """Read Quarantine Delta table."""
@@ -153,24 +186,63 @@ class SilverReconciliation:
 
         return result
 
-    def generate_report(self, results: List[Dict]) -> Dict:
-        """Generate reconciliation report."""
+    def verify_full_pipeline(self, topic: str, source_count: int, bronze_df: DataFrame,
+                              silver_df: DataFrame, gold_df: DataFrame, quarantine_df: DataFrame) -> Dict:
+        """Verify full pipeline: source -> bronze -> silver -> gold + quarantine."""
+        bronze_count = bronze_df.count()
+        silver_count = silver_df.count()
+        gold_count = gold_df.count()
+        quarantine_count = quarantine_df.count()
+
+        # Calculate deltas
+        bronze_delta = source_count - bronze_count
+        silver_delta = bronze_count - silver_count - quarantine_count
+        gold_delta = silver_count - gold_count  # Approximate
+
+        # Tolerance check (5% by default)
+        max_delta = int(source_count * self.tolerance_pct)
+
+        bronze_ok = abs(bronze_delta) <= max_delta
+        silver_ok = abs(silver_delta) <= max_delta
+        # Gold delta is approximate (due to joins, SCD2)
+
+        return {
+            "topic": topic,
+            "source": source_count,
+            "bronze": bronze_count,
+            "silver": silver_count,
+            "gold": gold_count,
+            "quarantine": quarantine_count,
+            "bronze_delta": bronze_delta,
+            "silver_delta": silver_delta,
+            "gold_delta": gold_delta,
+            "bronze_ok": bronze_ok,
+            "silver_ok": silver_ok,
+            "status": "PASS" if (bronze_ok and silver_ok) else "FAIL"
+        }
+
+    def generate_report(self, dedup_results: List[Dict], pipeline_results: List[Dict]) -> Dict:
+        """Generate full reconciliation report."""
         report = {
             "timestamp": datetime.utcnow().isoformat() + "Z",
-            "topics": {},
+            "tolerance_pct": self.tolerance_pct,
+            "deduplication": {},
+            "pipeline": {},
             "summary": {
+                "total_source": 0,
                 "total_bronze": 0,
                 "total_silver": 0,
-                "total_expected_silver": 0,
+                "total_gold": 0,
+                "total_quarantine": 0,
                 "topics_passed": 0,
                 "topics_failed": 0,
                 "topics_skipped": 0,
             }
         }
 
-        for result in results:
+        for result in dedup_results:
             topic = result["topic"]
-            report["topics"][topic] = result
+            report["deduplication"][topic] = result
 
             if result["status"] == "PASS":
                 report["summary"]["topics_passed"] += 1
@@ -179,9 +251,18 @@ class SilverReconciliation:
             else:
                 report["summary"]["topics_skipped"] += 1
 
-            report["summary"]["total_bronze"] += result.get("bronze_count", 0)
-            report["summary"]["total_silver"] += result.get("silver_count", 0)
-            report["summary"]["total_expected_silver"] += result.get("expected_silver", 0)
+        for result in pipeline_results:
+            topic = result["topic"]
+            report["pipeline"][topic] = result
+
+            report["summary"]["total_source"] += result.get("source", 0)
+            report["summary"]["total_bronze"] += result.get("bronze", 0)
+            report["summary"]["total_silver"] += result.get("silver", 0)
+            report["summary"]["total_gold"] += result.get("gold", 0)
+            report["summary"]["total_quarantine"] += result.get("quarantine", 0)
+
+            if result["status"] == "FAIL":
+                report["summary"]["topics_failed"] += 1
 
         return report
 
@@ -189,7 +270,7 @@ class SilverReconciliation:
         """Save reconciliation report to file."""
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, 'w') as f:
-            json.dump(report, f, indent=2)
+            json.dump(report, f, indent=2, default=str)
         logger.info(f"Reconciliation report saved to {output_path}")
 
     def run(self, topics: List[str] = None) -> List[Dict]:
@@ -200,46 +281,69 @@ class SilverReconciliation:
         if topics is None:
             topics = list(TOPIC_SCHEMAS.keys())
 
-        results = []
+        dedup_results = []
+        pipeline_results = []
+
         for topic in topics:
             logger.info(f"=== Reconciling {topic} ===")
 
+            source_count = self.read_source(topic)
             bronze_df = self.read_bronze(topic)
             silver_df = self.read_silver(topic)
             quarantine_df = self.read_quarantine(topic)
 
+            # Map topic to Gold table
+            gold_table_map = {
+                'customers': 'dim_customer',
+                'sellers': 'dim_seller',
+                'products': 'dim_product',
+                'orders': 'fact_orders',
+                'order_items': 'fact_orders',
+                'payments': 'fact_payments',
+                'refunds': 'fact_payments',
+                'seller_verification': 'fact_payments',
+            }
+            gold_table = gold_table_map.get(topic, '')
+            gold_df = self.read_gold(gold_table) if gold_table else self.spark.createDataFrame([], [])
+
             if bronze_df.count() == 0:
                 logger.info(f"No Bronze data for {topic}, skipping")
-                results.append({"topic": topic, "status": "SKIPPED", "reason": "No Bronze data"})
+                dedup_results.append({"topic": topic, "status": "SKIPPED", "reason": "No Bronze data"})
+                pipeline_results.append({"topic": topic, "source": source_count, "bronze": 0, "silver": 0, "gold": 0, "quarantine": 0, "status": "SKIPPED"})
                 continue
 
-            result = self.verify_deduplication(bronze_df, silver_df, topic)
-            result["quarantine_count"] = quarantine_df.count()
+            # Deduplication verification
+            dedup_result = self.verify_deduplication(bronze_df, silver_df, topic)
+            dedup_results.append(dedup_result)
 
-            status_icon = "✅" if result["status"] == "PASS" else ("⚠️" if result["status"] == "SKIPPED" else "❌")
-            logger.info(f"{status_icon} {topic}: Bronze={result['bronze_count']}, Silver={result['silver_count']}, Expected={result.get('expected_silver', 'N/A')}, Status={result['status']}")
+            # Full pipeline verification
+            pipeline_result = self.verify_full_pipeline(topic, source_count, bronze_df, silver_df, gold_df, quarantine_df)
+            pipeline_results.append(pipeline_result)
 
-            results.append(result)
+            status_icon = "✅" if pipeline_result["status"] == "PASS" else ("⚠️" if pipeline_result["status"] == "SKIPPED" else "❌")
+            logger.info(f"{status_icon} {topic}: source={pipeline_result['source']}, bronze={pipeline_result['bronze']}, silver={pipeline_result['silver']}, gold={pipeline_result['gold']}, quarantine={pipeline_result['quarantine']}, status={pipeline_result['status']}")
 
         # Generate and save report
-        report = self.generate_report(results)
+        report = self.generate_report(dedup_results, pipeline_results)
         self.save_report(report)
 
         # Overall status
         logger.info(f"\n=== Summary ===")
+        logger.info(f"Total Source: {report['summary']['total_source']}")
         logger.info(f"Total Bronze: {report['summary']['total_bronze']}")
         logger.info(f"Total Silver: {report['summary']['total_silver']}")
-        logger.info(f"Total Expected Silver: {report['summary']['total_expected_silver']}")
+        logger.info(f"Total Gold: {report['summary']['total_gold']}")
+        logger.info(f"Total Quarantine: {report['summary']['total_quarantine']}")
         logger.info(f"Topics Passed: {report['summary']['topics_passed']}")
         logger.info(f"Topics Failed: {report['summary']['topics_failed']}")
         logger.info(f"Topics Skipped: {report['summary']['topics_skipped']}")
 
         if report["summary"]["topics_failed"] == 0:
             logger.info("\n✅ RECONCILIATION PASSED")
+            return pipeline_results
         else:
             logger.info("\n❌ RECONCILIATION FAILED")
-
-        return results
+            sys.exit(1)
 
 
 def main():
@@ -253,10 +357,9 @@ def main():
     recon = SilverReconciliation()
 
     try:
-        results = recon.run(args.topics)
-        failed = [r for r in results if r.get("status") == "FAIL"]
-        if failed:
-            sys.exit(1)
+        recon.run(args.topics)
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"Reconciliation failed: {e}", exc_info=True)
         sys.exit(1)

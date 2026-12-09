@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
 StreamForge Bronze Ingestion - Kafka to Delta Lake (Bronze Layer)
-Structured Streaming job with event-time watermarks, checkpointing, and idempotent foreachBatch.
+Structured Streaming job with checkpointing and idempotent foreachBatch.
+
+Bronze layer keeps ALL events raw (append-only) with Kafka metadata:
+  _kafka_topic, _kafka_partition, _kafka_offset, _ingest_ts, _batch_id
+
+Idempotent writes via Delta MERGE on (topic, partition, offset).
+No deduplication in Bronze - that happens in Silver layer.
 """
 
 import os
@@ -12,7 +18,7 @@ from typing import Dict, Any
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType
+from pyspark.sql.types import TimestampType, LongType, StringType
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -93,31 +99,31 @@ class BronzeIngestion:
         """Parse Kafka message value using the provided schema."""
         from pyspark.sql.functions import from_json, col
 
-        # Extract value as string and parse JSON
+        # Extract value as string and parse JSON, KEEP all Kafka metadata
         parsed = df.select(
             F.col("key").cast("string").alias("key"),
             F.from_json(F.col("value").cast("string"), schema).alias("data"),
-            F.col("topic"),
-            F.col("partition"),
-            F.col("offset"),
-            F.col("timestamp").alias("kafka_timestamp")
+            F.col("topic").alias("_kafka_topic"),
+            F.col("partition").alias("_kafka_partition"),
+            F.col("offset").alias("_kafka_offset"),
+            F.col("timestamp").alias("_kafka_timestamp")
         ).select(
-            "key", "topic", "partition", "offset", "kafka_timestamp",
+            "key", "_kafka_topic", "_kafka_partition", "_kafka_offset", "_kafka_timestamp",
             "data.*"
         )
 
         # Add processing metadata
-        parsed = parsed.withColumn("_ingestion_ts", F.current_timestamp()) \
-                      .withColumn("_source_topic", F.col("topic"))
+        parsed = parsed.withColumn("_ingest_ts", F.current_timestamp()) \
+                      .withColumn("_source_topic", F.col("_kafka_topic"))
 
         return parsed
 
-    def add_watermark(self, df: DataFrame, event_time_col: str, watermark_delay: str = "10 minutes") -> DataFrame:
-        """Add event-time watermark for late event handling."""
-        return df.withWatermark(event_time_col, watermark_delay)
+    def write_to_bronze(self, df: DataFrame, topic: str) -> Any:
+        """Write streaming DataFrame to Bronze Delta table with foreachBatch for idempotency.
 
-    def write_to_bronze(self, df: DataFrame, topic: str, event_time_col: str) -> Any:
-        """Write streaming DataFrame to Bronze Delta table with foreachBatch for idempotency."""
+        Idempotent via Delta MERGE on (_kafka_topic, _kafka_partition, _kafka_offset).
+        Bronze keeps ALL events raw - no deduplication here.
+        """
         delta_config = get_delta_config()
         base_path = delta_config["path"]
         checkpoint_base = delta_config["checkpointLocation"]
@@ -128,38 +134,50 @@ class BronzeIngestion:
         logger.info(f"Writing {topic} to {table_path} with checkpoint {checkpoint_path}")
 
         def foreach_batch_function(batch_df: DataFrame, batch_id: int):
-            """Idempotent foreachBatch write with deduplication."""
+            """Idempotent foreachBatch write using Delta MERGE on Kafka offsets."""
             if batch_df.isEmpty():
                 logger.info(f"Batch {batch_id} for {topic} is empty, skipping")
                 return
 
             logger.info(f"Processing batch {batch_id} for {topic} with {batch_df.count()} records")
 
-            # Deduplicate within batch using business key + event time
-            # Keep the latest record per business key
-            business_keys = self._get_business_keys(topic)
+            # Add batch_id for traceability
+            batch_df = batch_df.withColumn("_batch_id", F.lit(batch_id).cast(LongType()))
 
-            if business_keys and event_time_col in batch_df.columns:
-                # Deduplicate: keep latest event time per business key
-                window_spec = Window.partitionBy(*business_keys).orderBy(F.col(event_time_col).desc())
-                deduped = batch_df.withColumn("_rn", F.row_number().over(window_spec)) \
-                                  .filter(F.col("_rn") == 1) \
-                                  .drop("_rn")
-            else:
-                deduped = batch_df
+            # Write to Delta with MERGE for idempotency on Kafka offsets
+            # This ensures exactly-once semantics even if batch is retried
+            from delta.tables import DeltaTable
 
-            # Write to Delta with merge for idempotency
-            # Since we're in foreachBatch, we can use Delta's MERGE for upserts
-            # But for Bronze we just append with deduplication
-            deduped.write \
-                .format("delta") \
-                .mode("append") \
-                .option("mergeSchema", "true") \
-                .save(table_path)
+            try:
+                # Check if table exists
+                if DeltaTable.isDeltaTable(self.spark, table_path):
+                    bronze_table = DeltaTable.forPath(self.spark, table_path)
 
-            logger.info(f"Batch {batch_id} for {topic} written successfully")
+                    # MERGE on Kafka metadata (topic, partition, offset) for idempotency
+                    merge_condition = (
+                        "target._kafka_topic = source._kafka_topic AND "
+                        "target._kafka_partition = source._kafka_partition AND "
+                        "target._kafka_offset = source._kafka_offset"
+                    )
 
-        from pyspark.sql import Window
+                    bronze_table.alias("target").merge(
+                        batch_df.alias("source"),
+                        merge_condition
+                    ).whenNotMatchedInsertAll().execute()
+
+                    logger.info(f"Batch {batch_id} for {topic} MERGEd successfully")
+                else:
+                    # First run - create table
+                    batch_df.write \
+                        .format("delta") \
+                        .mode("overwrite") \
+                        .option("mergeSchema", "true") \
+                        .save(table_path)
+                    logger.info(f"Created new Bronze table for {topic} with batch {batch_id}")
+
+            except Exception as e:
+                logger.error(f"Error writing batch {batch_id} for {topic}: {e}", exc_info=True)
+                raise
 
         query = df.writeStream \
             .foreachBatch(foreach_batch_function) \
@@ -169,22 +187,8 @@ class BronzeIngestion:
 
         return query
 
-    def _get_business_keys(self, topic: str) -> list:
-        """Get business key columns for each topic."""
-        keys = {
-            'customers': ['customer_id'],
-            'sellers': ['seller_id'],
-            'products': ['product_id'],
-            'orders': ['order_id'],
-            'order_items': ['order_item_id'],
-            'payments': ['payment_id'],
-            'refunds': ['refund_id'],
-            'seller_verification': ['verification_id'],
-        }
-        return keys.get(topic, [])
-
     def _get_event_time_column(self, topic: str) -> str:
-        """Get the event time column for each topic."""
+        """Get the event time column for each topic (kept for reference, not used for watermark)."""
         event_times = {
             'customers': 'created_at',
             'sellers': 'created_at',
@@ -210,18 +214,15 @@ class BronzeIngestion:
             # Read from Kafka
             kafka_df = self.read_kafka_stream(topic)
 
-            # Parse messages
+            # Parse messages (keeps all Kafka metadata)
             schema = TOPIC_SCHEMAS[topic]
             parsed_df = self.parse_kafka_message(kafka_df, schema)
 
-            # Get event time column
-            event_time_col = self._get_event_time_column(topic)
-
-            # Add watermark for event-time processing
-            watermarked_df = self.add_watermark(parsed_df, event_time_col, "10 minutes")
+            # NO withWatermark - Bronze is append-only, no stateful processing
+            # Watermark is used in Silver layer for late-event handling
 
             # Write to Bronze
-            query = self.write_to_bronze(watermarked_df, topic, event_time_col)
+            query = self.write_to_bronze(parsed_df, topic)
             self.queries[topic] = query
 
             logger.info(f"Stream for {topic} started with query ID: {query.id}")

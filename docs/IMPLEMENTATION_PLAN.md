@@ -32,15 +32,18 @@ M0 (Repo & Environment) [DONE]
 | M4 | ✅ DONE | High | 6-8 | M3 |
 | M5 | ✅ DONE | High | 6-8 | M4 |
 | M5b | ✅ DONE | Medium | 4-6 | M5 |
-| M6 | ✅ DONE | Medium | 4-6 | M5 |
+| M6 | ⚠️ PARTIAL | Medium | 4-6 | M5 |
 | M7 | ⏳ TO BUILD | High | 8-10 | M6 (+ approval) |
 | M11 | ⏳ TO BUILD | Medium | 4-6 | All |
 
-**SKIPPED (Tier 2/3 — Do Not Build):**
+**SKIPPED / NOT BUILT (Tier 2/3 — Do Not Build):**
 - M7b: Real Hive on EMR
 - M8: Databricks
 - M9: Performance benchmarks
 - M10: ML model, MLflow, PSI drift
+- YAML data contracts
+- metrics.yml / metrics views
+- Data lineage documentation
 
 ---
 
@@ -61,7 +64,7 @@ M0 (Repo & Environment) [DONE]
 
 ### M0: Repo and Environment
 ```bash
-make up        # Starts Kafka, MinIO, Airflow in < 10 min
+make up        # Starts Kafka, LocalStack, Postgres, Airflow, Spark in < 10 min
 make down      # Stops all services cleanly
 make status    # Shows all services healthy
 ```

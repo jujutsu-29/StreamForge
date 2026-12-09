@@ -1,0 +1,173 @@
+name: StreamForge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: '3.11'
+  SPARK_VERSION: '3.5.0'
+  DELTA_VERSION: '3.2.0'
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install ruff
+        run: pip install ruff==0.4.0
+      - name: Run ruff
+        run: ruff check .
+
+  unit-tests:
+    name: Unit Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: |
+          pip install pytest==8.0.0 pyspark==${{ env.SPARK_VERSION }} delta-spark==${{ env.DELTA_VERSION }}
+      - name: Run unit tests
+        run: pytest tests/ -v --tb=short
+
+  pipeline-check:
+    name: Small Pipeline Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: |
+          pip install pytest==8.0.0 pyspark==${{ env.SPARK_VERSION }} delta-spark==${{ env.DELTA_VERSION }} kafka-python==2.0.2 pandas==2.2.0 faker==24.1.0
+      - name: Start LocalStack
+        run: |
+          docker run -d --name localstack \
+            -p 4566:4566 \
+            -e SERVICES=s3 \
+            -e AWS_ACCESS_KEY_ID=test \
+            -e AWS_SECRET_ACCESS_KEY=test \
+            localstack/localstack:2.3.0
+          sleep 10
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://bronze --region us-east-1
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://silver --region us-east-1
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://gold --region us-east-1
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://quarantine --region us-east-1
+          aws --endpoint-url=http://localhost:4566 s3 mb s3://checkpoints --region us-east-1
+      - name: Start Kafka
+        run: |
+          docker run -d --name kafka \
+            -p 9092:9092 \
+            -e KAFKA_NODE_ID=1 \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT \
+            -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
+            -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+            -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
+            -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+            -e KAFKA_NUM_PARTITIONS=6 \
+            -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+            confluentinc/cp-kafka:7.7.0
+          sleep 15
+      - name: Create Kafka topics
+        run: |
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic customers --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic sellers --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic products --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic orders --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic order_items --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic payments --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic refunds --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic seller_verification --partitions 6 --replication-factor 1
+          docker exec kafka kafka-topics --bootstrap-server localhost:9092 \
+            --create --topic dead_letter --partitions 6 --replication-factor 1
+      - name: Generate test data
+        run: |
+          python generator/generate.py --scale dev --seed 42
+      - name: Produce to Kafka
+        run: |
+          python generator/produce_to_kafka.py --rate 1000
+      - name: Run Bronze streaming (once)
+        run: |
+          cd spark/streaming && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.spark:spark-sql-kafka-0-10_2.12:${{ env.SPARK_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            bronze_ingestion.py --once
+      - name: Run Silver build
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            silver_build.py
+      - name: Run Silver quarantine
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            silver_quarantine.py
+      - name: Run Silver recon
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            silver_recon.py
+      - name: Run Gold build
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            gold_build.py
+      - name: Run PII verification
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            pii_hash.py
+      - name: Run Gold SCD2 tests
+        run: |
+          cd spark/batch && spark-submit \
+            --packages io.delta:delta-spark_2.12:${{ env.DELTA_VERSION }},org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 \
+            --repositories https://repo1.maven.org/maven2 \
+            gold_sc2_test.py
+
+  # Only run on main branch after all checks pass
+  notify:
+    name: Notify Status
+    needs: [lint, unit-tests, pipeline-check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all jobs passed
+        if: ${{ contains(needs.*.result, 'failure') }}
+        run: |
+          echo "Some checks failed"
+          exit 1
+      - name: All checks passed
+        run: echo "All CI checks passed!"

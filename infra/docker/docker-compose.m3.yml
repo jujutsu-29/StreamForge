@@ -114,6 +114,7 @@ services:
       SPARK_EXECUTOR_MEMORY: 2g
       SPARK_EXECUTOR_CORES: 2
       IVY_HOME: /tmp/spark/ivy2
+      PII_SALT: "streamforge-pii-salt-2026-dev-only"
     volumes:
       - ../../spark:/opt/spark-apps
       - ../../data:/opt/data
@@ -133,7 +134,7 @@ services:
           memory: 2G
 
   # ============================================================
-  # Postgres for Airflow metadata (for future M6)
+  # Postgres for Airflow metadata
   # ============================================================
   postgres:
     image: postgres:15-alpine
@@ -153,12 +154,60 @@ services:
     networks:
       - streamforge-network
 
+  # ============================================================
+  # Airflow Standalone (webserver + scheduler in one)
+  # ============================================================
+  airflow:
+    image: apache/airflow:2.9.0-python3.11
+    hostname: airflow
+    container_name: streamforge-airflow
+    entrypoint: /bin/bash
+    command: >
+      -c "
+      airflow db migrate &&
+      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com &&
+      airflow standalone
+      "
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__WEBSERVER__SECRET_KEY: streamforge-secret-key
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      PII_SALT: "streamforge-pii-salt-2026-dev-only"
+    ports:
+      - "18080:8080"
+    volumes:
+      - ../../dags:/opt/airflow/dags
+      - ../../spark:/opt/spark-apps
+      - ../../data:/opt/data
+      - airflow_logs:/opt/airflow/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - streamforge-network
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+
 volumes:
   kafka_data:
   localstack_data:
   postgres_data:
   spark_data:
+  airflow_logs:
 
 networks:
   streamforge-network:
-    driver: bridge
+    external: true
+    name: streamforge_streamforge-network

@@ -2,16 +2,18 @@
 """
 StreamForge Silver Layer Build - Bronze to Silver with MERGE Upserts
 Deduplicates by business key (latest event time), idempotent MERGE into Silver.
+Handles late data: older events never overwrite newer ones.
+Supports incremental processing via pipeline_watermarks table.
 """
 
 import os
 import sys
 import logging
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, StructField
+from pyspark.sql.types import TimestampType, StringType, LongType, StructType, StructField
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -75,13 +77,13 @@ class SilverBuilder:
         logger.info("Spark session created successfully")
         return self.spark
 
-    def read_bronze(self, topic: str) -> DataFrame:
-        """Read Bronze Delta table."""
+    def read_bronze(self, topic: str, incremental: bool = True) -> DataFrame:
+        """Read Bronze Delta table. If incremental, only reads new records since last watermark."""
         delta_config = get_delta_config()
         base_path = delta_config["path"]
         table_path = f"{base_path}/{topic}"
 
-        logger.info(f"Reading Bronze {topic} from {table_path}")
+        logger.info(f"Reading Bronze {topic} from {table_path} (incremental={incremental})")
         df = self.spark.read.format("delta").load(table_path)
 
         # Filter out Bronze metadata columns we don't need
@@ -90,11 +92,70 @@ class SilverBuilder:
             if col in df.columns:
                 df = df.drop(col)
 
+        if incremental:
+            # Get last processed watermark
+            last_watermark = self.get_watermark(topic)
+            if last_watermark:
+                event_time = self.event_time_cols.get(topic, 'updated_at')
+                if event_time in df.columns:
+                    df = df.filter(F.col(event_time) > last_watermark)
+                    logger.info(f"Incremental read: filtering {topic} where {event_time} > {last_watermark}")
+
         logger.info(f"Bronze {topic}: {df.count()} records")
         return df
 
+    def get_watermark(self, topic: str) -> Optional[str]:
+        """Get last processed watermark for a topic from pipeline_watermarks table."""
+        delta_config = get_delta_config()
+        base_path = delta_config["path"].replace("bronze", "silver")
+        watermark_path = f"{base_path}/_pipeline_watermarks"
+
+        try:
+            watermark_df = self.spark.read.format("delta").load(watermark_path)
+            result = watermark_df.filter(F.col("topic") == topic).agg(F.max("last_event_time")).collect()
+            if result and result[0][0]:
+                return str(result[0][0])
+        except:
+            pass
+        return None
+
+    def update_watermark(self, topic: str, max_event_time: str) -> None:
+        """Update watermark for a topic in pipeline_watermarks table."""
+        from delta.tables import DeltaTable
+
+        delta_config = get_delta_config()
+        base_path = delta_config["path"].replace("bronze", "silver")
+        watermark_path = f"{base_path}/_pipeline_watermarks"
+
+        # Create watermark record
+        watermark_data = [{
+            "topic": topic,
+            "last_event_time": max_event_time,
+            "updated_at": F.current_timestamp()
+        }]
+
+        watermark_df = self.spark.createDataFrame(watermark_data, [
+            StructField("topic", StringType(), False),
+            StructField("last_event_time", TimestampType(), False),
+            StructField("updated_at", TimestampType(), False)
+        ])
+
+        if DeltaTable.isDeltaTable(self.spark, watermark_path):
+            watermark_table = DeltaTable.forPath(self.spark, watermark_path)
+            watermark_table.alias("target").merge(
+                watermark_df.alias("source"),
+                "target.topic = source.topic"
+            ).whenMatchedUpdate(set={
+                "last_event_time": "source.last_event_time",
+                "updated_at": "source.updated_at"
+            }).whenNotMatchedInsertAll().execute()
+        else:
+            watermark_df.write.format("delta").mode("overwrite").save(watermark_path)
+
+        logger.info(f"Updated watermark for {topic} to {max_event_time}")
+
     def deduplicate(self, df: DataFrame, topic: str) -> DataFrame:
-        """Deduplicate by business key, keeping latest event time."""
+        """Deduplicate by business key, keeping latest event time (tie-break on offset)."""
         keys = self.business_keys.get(topic, [])
         event_time = self.event_time_cols.get(topic, 'updated_at')
 
@@ -105,7 +166,12 @@ class SilverBuilder:
         logger.info(f"Deduplicating {topic} on keys={keys}, event_time={event_time}")
 
         from pyspark.sql import Window
-        window_spec = Window.partitionBy(*keys).orderBy(F.col(event_time).desc())
+        # Tie-break on _kafka_offset (desc) for same event_time
+        order_cols = [F.col(event_time).desc()]
+        if '_kafka_offset' in df.columns:
+            order_cols.append(F.col('_kafka_offset').desc())
+
+        window_spec = Window.partitionBy(*keys).orderBy(*order_cols)
         deduped = df.withColumn("_rn", F.row_number().over(window_spec)) \
                     .filter(F.col("_rn") == 1) \
                     .drop("_rn")
@@ -120,22 +186,26 @@ class SilverBuilder:
         """Add Silver layer metadata columns."""
         from pyspark.sql.functions import current_timestamp, lit
 
-        # Add surrogate key for dimension tables (will be used in Gold)
         silver_df = df.withColumn("_silver_ts", current_timestamp()) \
                       .withColumn("_silver_batch_id", lit("batch_" + F.date_format(current_timestamp(), "yyyyMMdd_HHmmss")))
 
         return silver_df
 
-    def merge_to_silver(self, df: DataFrame, topic: str) -> None:
-        """MERGE into Silver Delta table with upsert logic."""
+    def merge_to_silver(self, df: DataFrame, topic: str, full_refresh: bool = False) -> None:
+        """MERGE into Silver Delta table with upsert logic.
+
+        Condition: WHEN MATCHED AND source.updated_at >= target.updated_at THEN UPDATE
+        This ensures older data never overwrites newer data.
+        """
         from delta.tables import DeltaTable
 
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "silver")
         table_path = f"{base_path}/{topic}"
         keys = self.business_keys.get(topic, [])
+        event_time = self.event_time_cols.get(topic, 'updated_at')
 
-        logger.info(f"MERGE {topic} to Silver at {table_path}")
+        logger.info(f"MERGE {topic} to Silver at {table_path} (full_refresh={full_refresh})")
 
         if not keys:
             logger.warning(f"No business keys for {topic}, doing append only")
@@ -145,35 +215,40 @@ class SilverBuilder:
         # Check if Silver table exists
         silver_exists = DeltaTable.isDeltaTable(self.spark, table_path)
 
-        if silver_exists:
+        if silver_exists and not full_refresh:
             silver_table = DeltaTable.forPath(self.spark, table_path)
 
             # Build merge condition
             merge_condition = " AND ".join([f"target.{k} = source.{k}" for k in keys])
 
-            # MERGE: update if exists, insert if new
+            # MERGE: only update if source is newer or equal (late data protection)
+            # When matched and source is older, do nothing (keep target)
             silver_table.alias("target").merge(
                 df.alias("source"),
                 merge_condition
-            ).whenMatchedUpdateAll().whenNotMatchedInsertAll().execute()
+            ).whenMatchedUpdate(
+                condition=f"source.{event_time} >= target.{event_time}",
+                set={c: f"source.{c}" for c in df.columns if c not in keys}
+            ).whenNotMatchedInsertAll().execute()
 
-            logger.info(f"MERGE completed for {topic}")
+            logger.info(f"MERGE completed for {topic} (late data protected)")
         else:
-            # First run - create table
+            # First run or full refresh - create/overwrite table
             df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
             logger.info(f"Created new Silver table for {topic}")
 
-    def write_quarantine(self, topic: str, duplicate_count: int) -> None:
-        """Write quarantine records for defect log matching."""
-        # This will be expanded in silver_quarantine.py
-        pass
+        # Update watermark with max event time from processed data
+        if event_time in df.columns and df.count() > 0:
+            max_time = df.agg(F.max(event_time)).collect()[0][0]
+            if max_time:
+                self.update_watermark(topic, str(max_time))
 
-    def process_topic(self, topic: str) -> Dict:
+    def process_topic(self, topic: str, full_refresh: bool = False) -> Dict:
         """Process a single topic: read Bronze -> dedup -> MERGE to Silver."""
-        logger.info(f"=== Processing {topic} ===")
+        logger.info(f"=== Processing {topic} (full_refresh={full_refresh}) ===")
 
         # Read Bronze
-        bronze_df = self.read_bronze(topic)
+        bronze_df = self.read_bronze(topic, incremental=not full_refresh)
         bronze_count = bronze_df.count()
 
         if bronze_count == 0:
@@ -189,7 +264,7 @@ class SilverBuilder:
         silver_df = self.add_silver_metadata(deduped_df, topic)
 
         # MERGE to Silver
-        self.merge_to_silver(silver_df, topic)
+        self.merge_to_silver(silver_df, topic, full_refresh=full_refresh)
 
         # Verify Silver count
         delta_config = get_delta_config()
@@ -206,7 +281,7 @@ class SilverBuilder:
             "duplicates_removed": duplicates_removed
         }
 
-    def run(self, topics: List[str] = None) -> List[Dict]:
+    def run(self, topics: List[str] = None, full_refresh: bool = False) -> List[Dict]:
         """Run Silver build for all or specified topics."""
         if not self.spark:
             self.create_spark_session()
@@ -217,7 +292,7 @@ class SilverBuilder:
         results = []
         for topic in topics:
             try:
-                result = self.process_topic(topic)
+                result = self.process_topic(topic, full_refresh=full_refresh)
                 results.append(result)
             except Exception as e:
                 logger.error(f"Failed to process {topic}: {e}", exc_info=True)
@@ -244,13 +319,14 @@ def main():
 
     parser = argparse.ArgumentParser(description="StreamForge Silver Build")
     parser.add_argument("--topics", nargs="+", help="Specific topics to process (default: all)")
+    parser.add_argument("--full-refresh", action="store_true", help="Ignore watermarks, reprocess all Bronze data")
 
     args = parser.parse_args()
 
     builder = SilverBuilder()
 
     try:
-        results = builder.run(args.topics)
+        results = builder.run(args.topics, full_refresh=args.full_refresh)
         # Check for errors
         errors = [r for r in results if "error" in r]
         if errors:

@@ -35,29 +35,14 @@ dag = DAG(
 # Task Definitions
 # ============================================================
 
-def check_silver_data(**context):
-    """Check if Silver data exists before proceeding."""
-    import subprocess
-    result = subprocess.run([
-        'docker', 'exec', 'streamforge-localstack', 'awslocal', 's3', 'ls', 's3://silver/'
-    ], capture_output=True, text=True)
-    if result.returncode != 0 or 'PRE' not in result.stdout:
-        raise ValueError("No Silver data found - run streaming first")
-    return "Silver data available"
-
 # Silver Layer Tasks
-check_silver = PythonOperator(
-    task_id='check_silver_data',
-    python_callable=check_silver_data,
-    dag=dag,
-)
-
 silver_build = BashOperator(
     task_id='silver_build',
     bash_command=(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -72,6 +57,7 @@ silver_quarantine = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -86,6 +72,7 @@ silver_recon = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -101,6 +88,7 @@ gold_build = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -115,6 +103,7 @@ gold_sc2_test = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -130,6 +119,7 @@ pii_hash = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '
@@ -142,7 +132,7 @@ pii_hash = BashOperator(
 # Task Dependencies
 # ============================================================
 
-check_silver >> silver_build >> silver_quarantine >> silver_recon >> gold_build
+silver_build >> silver_quarantine >> silver_recon >> gold_build
 gold_build >> gold_sc2_test
 gold_build >> pii_hash
 
@@ -153,6 +143,7 @@ silver_rerun = BashOperator(
         'docker run --rm --network streamforge_streamforge-network '
         '-v /home/rajtilak/stuff_/data_pro/spark:/opt/spark-apps '
         '-v /home/rajtilak/stuff_/data_pro/data:/opt/data '
+        '-v /home/rajtilak/stuff_/data_pro/spark/ivy2:/root/.ivy2 '
         'spark:3.5.0 '
         '/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit '
         '--packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 '

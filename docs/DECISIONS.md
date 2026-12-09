@@ -29,7 +29,7 @@
 ### Checkpointing
 - **Interval**: 30 seconds
 - **Mode**: Exactly-once (via foreachBatch + Delta transaction)
-- **Location**: MinIO `s3://checkpoints/streaming/`
+- **Location**: LocalStack S3 `s3a://checkpoints/streaming/`
 - **Tradeoff**: Frequent checkpoints = faster recovery but more S3 API costs; 30s is reasonable for dev
 
 ### Failure Recovery Semantics
@@ -131,7 +131,7 @@
 - `model_scoring`: Weekly seller risk scoring
 
 ### Retry & SLA
-- Retries: 3 with exponential backoff (5min, 15min, 45min)
+- Retries: 2 with exponential backoff (5min, 15min)
 - SLA: 4 hours for daily DAG, 1 hour for quality DAG
 - Failure alert: Log + email stub (configured in Airflow UI)
 
