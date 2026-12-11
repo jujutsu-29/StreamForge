@@ -29,6 +29,8 @@ jobs:
   unit-tests:
     name: Unit Tests (pytest)
     runs-on: ubuntu-latest
+    env:
+      PII_SALT: ci-test-salt-2026
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -45,6 +47,8 @@ jobs:
     name: Small Pipeline Check
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      PII_SALT: ci-test-salt-2026
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
