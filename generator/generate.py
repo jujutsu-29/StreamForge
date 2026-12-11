@@ -4,7 +4,7 @@ StreamForge Data Generator
 Generates synthetic marketplace events with injected defects for testing.
 
 Entities: customers, sellers, products, orders, order_items, payments, refunds, seller_verification
-Defects: duplicates, late/out-of-order, null FKs, malformed emails, schema drift, deleted-reinserted keys, fraud patterns
+Defects: duplicates, late/out-of-order, null FKs, malformed emails, schema drift, fraud patterns
 """
 
 import argparse
@@ -59,7 +59,6 @@ class DataGenerator:
             "null_fk": 0.01,
             "malformed_email": 0.015,
             "schema_drift": 0.005,
-            "deleted_reinserted": 0.005,
             "fraud_pattern": 0.01,
         }
 
@@ -85,10 +84,6 @@ class DataGenerator:
         self.payment_id = 1
         self.refund_id = 1
         self.verification_id = 1
-
-        # For tracking deleted/reinserted keys
-        self.deleted_customers = set()
-        self.deleted_sellers = set()
 
         # For fraud patterns
         self.fraud_seller_bank_hashes = {}
@@ -496,22 +491,6 @@ class DataGenerator:
                 "created_at": refund_time.isoformat(),
                 "_ingest_ts": self.ingest_ts
             }
-
-            # Inject deleted-then-reinserted key
-            if self._maybe_inject_defect("deleted_reinserted", "refunds", rid, refund_time.isoformat(), {}, "deleted_reinserted"):
-                # First mark as deleted (soft delete)
-                refund["_deleted"] = True
-                refund["_deleted_at"] = refund_time.isoformat()
-                self._log_defect("deleted_reinserted", "refunds", rid, refund_time.isoformat(), "marked_deleted")
-                # Then reinsert with same key but new timestamp
-                reinsert_time = refund_time + timedelta(hours=self.rng.randint(1, 24))
-                reinsert = refund.copy()
-                reinsert["_deleted"] = False
-                reinsert["_reinserted_at"] = reinsert_time.isoformat()
-                reinsert["refund_timestamp"] = reinsert_time.isoformat()
-                reinsert["created_at"] = reinsert_time.isoformat()
-                self.refunds.append(reinsert)
-                self._log_defect("deleted_reinserted", "refunds", rid, reinsert_time.isoformat(), "reinserted")
 
             self.refunds.append(refund)
 
