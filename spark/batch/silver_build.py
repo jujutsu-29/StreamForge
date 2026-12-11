@@ -140,12 +140,7 @@ class SilverBuilder:
         from delta.tables import DeltaTable
 
         path = self._wm_path()
-        wm_schema = StructType([
-            StructField("topic", StringType(), False),
-            StructField("last_ingest_ts", TimestampType(), False),
-            StructField("updated_at", TimestampType(), False),
-        ])
-        src = self.spark.createDataFrame([(topic, max_ingest_ts, datetime.utcnow())], wm_schema)
+        src = self.spark.createDataFrame([(topic, max_ingest_ts, datetime.utcnow())], WM_SCHEMA)
 
         if DeltaTable.isDeltaTable(self.spark, path):
             (DeltaTable.forPath(self.spark, path).alias("t")
@@ -247,10 +242,6 @@ class SilverBuilder:
             df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
             logger.info(f"Created new Silver table for {topic}")
 
-        # Update watermark with max _ingest_ts from the Bronze slice we just processed
-        # This is done BEFORE dedupe/MERGE so we capture the slice boundary correctly
-        # Actually, we should update AFTER successful MERGE - see process_topic
-
     def process_topic(self, topic: str, full_refresh: bool = False) -> Dict:
         """Process a single topic: read Bronze -> dedup -> MERGE to Silver -> update watermark."""
         logger.info(f"=== Processing {topic} (full_refresh={full_refresh}) ===")
@@ -279,10 +270,10 @@ class SilverBuilder:
         # 4. Add Silver metadata
         silver_df = self.add_silver_metadata(deduped_df, topic)
 
-        # 4. MERGE to Silver
+        # 5. MERGE to Silver
         self.merge_to_silver(silver_df, topic, full_refresh=full_refresh)
 
-        # 5. ONLY AFTER successful MERGE: update watermark with max _ingest_ts from this slice
+        # 6. ONLY AFTER successful MERGE: update watermark with max _ingest_ts from this slice
         if max_ingest_ts is not None:
             self.update_watermark(topic, max_ingest_ts)
 

@@ -125,8 +125,8 @@ class TestSCD2:
         assert sk1 == sk2  # Stable surrogate keys
         print("Test 2 passed: Surrogate keys are stable across runs")
 
-    def test_merge_scd2_incremental(self, spark, temp_dir):
-        """Test 3: Incremental MERGE of only the LATEST version per business key (gold_build pattern)."""
+    def test_merge_scd2_full_rebuild(self, spark, temp_dir):
+        """Test 3: Full rebuild MERGE - feed ALL versions from build_scd2_versions (gold_build pattern)."""
         table_path = os.path.join(temp_dir, "dim_customer")
 
         # Initial load: customer C1 with 2 versions
@@ -142,9 +142,8 @@ class TestSCD2:
 
         spark.createDataFrame(v1_data).write.format("delta").mode("overwrite").save(table_path)
 
-        # In gold_build pattern, we build SCD2 from Bronze (one row per business key, latest version)
-        # and then MERGE those versions. The merge should receive ONLY the latest version per business key.
-        # This simulates gold_build: build SCD2 from Bronze, then MERGE those versions.
+        # In gold_build pattern, we build SCD2 from Bronze (ALL versions with correct intervals)
+        # and then MERGE those versions. The merge receives ALL versions, old ones re-closed.
         new_time = base_time + timedelta(days=20)
         v2_schema = StructType([
             StructField("customer_id", StringType(), False),
@@ -156,16 +155,23 @@ class TestSCD2:
             StructField("is_current", BooleanType(), True),
             StructField("customer_sk", LongType(), True),
         ])
-        # Only the LATEST version per business key (incremental pattern like gold_build)
-        latest_version = [
+        # ALL versions including the NEW one (full rebuild pattern like gold_build)
+        # Note: the OLD v2 now gets valid_to set to new version's valid_from
+        all_versions = [
+            Row(customer_id="C1", email="a@b.com", phone="555-0001", city="NYC",
+                valid_from=base_time, valid_to=base_time + timedelta(days=10),
+                is_current=False, customer_sk=1001),
+            Row(customer_id="C1", email="a@b.com", phone="555-0001", city="LA",
+                valid_from=base_time + timedelta(days=10), valid_to=base_time + timedelta(days=20),
+                is_current=False, customer_sk=1002),  # OLD v2 now CLOSED
             Row(customer_id="C1", email="a@b.com", phone="555-0001", city="SF",
                 valid_from=base_time + timedelta(days=20), valid_to=None,
                 is_current=True, customer_sk=1003),
         ]
 
-        latest_df = spark.createDataFrame(latest_version, schema=v2_schema)
+        all_versions_df = spark.createDataFrame(all_versions, schema=v2_schema)
 
-        merge_scd2(spark, latest_df, table_path, "customer_sk")
+        merge_scd2(spark, all_versions_df, table_path, "customer_sk")
 
         # Verify: should now have 3 versions, new one is current
         result = spark.read.format("delta").load(table_path).collect()
@@ -185,7 +191,7 @@ class TestSCD2:
         assert c1[2].valid_from == base_time + timedelta(days=20)
         assert c1[2].valid_to is None
 
-        print("Test 3 passed: Incremental MERGE of latest version works correctly")
+        print("Test 3 passed: Full rebuild MERGE of all versions works correctly")
 
     def test_point_in_time_join(self, spark):
         """Test 4: Fact with order_ts between versions resolves to correct SK."""

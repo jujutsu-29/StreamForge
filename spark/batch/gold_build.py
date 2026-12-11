@@ -85,63 +85,47 @@ def build_scd2_versions(df: DataFrame, key: str, tracked_cols: List[str], ts_col
     return v.select(*output_cols)
 
 
-def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str, business_key: str = None) -> None:
+def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str) -> None:
     """
     Idempotent MERGE for SCD2 dimension.
 
-    Logic:
-    - Match on business key (e.g., customer_id)
-    - When a new version arrives for an existing business key:
-      - Close the currently active row (set valid_to = new version's valid_from, is_current = false)
-      - Insert the new version (with its own surrogate key)
-    - Only the LATEST version per business key should be passed in versions DataFrame
+    Matches on surrogate key (sk). When a new version arrives:
+    - If the sk exists AND valid_to/is_current changed -> update (re-close old row)
+    - If the sk does not exist -> insert new version
+
+    This is idempotent: re-running with same versions produces same result.
+    Late-arriving versions are handled because the MERGE condition only updates
+    when valid_to or is_current actually change.
 
     Args:
         spark: SparkSession
-        versions: DataFrame with new versions (must include sk and business_key columns).
-                  Should contain only the LATEST version per business key.
+        versions: DataFrame with versions to merge (must include sk column)
         path: Delta table path
         sk: surrogate key column name
-        business_key: business key column name (for matching). If None, defaults to sk without "_sk" suffix.
     """
     from delta.tables import DeltaTable
-    from pyspark.sql import functions as F
 
-    if business_key is None:
-        # Try to infer business key from sk name (e.g., "customer_sk" -> "customer_id")
-        if sk.endswith("_sk"):
-            business_key = sk[:-3] + "_id"
-        else:
-            business_key = sk
+    if not DeltaTable.isDeltaTable(spark, path):
+        versions.write.format("delta").mode("overwrite").save(path)
+        return
 
-        if not DeltaTable.isDeltaTable(spark, path):
-            versions.write.format("delta").mode("overwrite").save(path)
-            return
+    target = DeltaTable.forPath(spark, path)
 
-        target = DeltaTable.forPath(spark, path)
+    # Build update set: only valid_to and is_current can change
+    update_set = {
+        "valid_to": f"s.valid_to",
+        "is_current": f"s.is_current",
+    }
 
-        # Build update set: close the old current row
-        update_set = {
-            "valid_to": F.col("s.valid_from"),  # Close at new version's valid_from
-            "is_current": F.lit(False),
-        }
-
-        # Step 1: Close the currently active row for each business key in versions
-        # Only match the CURRENTLY ACTIVE row (is_current = true AND valid_to is null)
-        # When matched AND target is current AND source is current (new version arriving):
-        # - Close the old current row (set valid_to = source.valid_from, is_current = false)
-        (target.alias("t")
-            .merge(versions.alias("s"), f"t.{business_key} = s.{business_key} AND t.is_current = true AND t.valid_to is null")
-            .whenMatchedUpdate(
-                condition=f"t.is_current = true AND s.is_current = true",
-                set=update_set
-            )
-            .execute())
-
-        # Step 2: Insert the new versions
-        # Use overwrite with mergeSchema to append new versions
-        # This is simpler and more reliable than trying to do it in a single MERGE
-        versions.write.format("delta").mode("append").option("mergeSchema", "true").save(path)
+    # MERGE on surrogate key
+    (target.alias("t")
+        .merge(versions.alias("s"), f"t.{sk} = s.{sk}")
+        .whenMatchedUpdate(
+            condition=f"NOT (t.valid_to <=> s.valid_to) OR t.is_current != s.is_current",
+            set=update_set
+        )
+        .whenNotMatchedInsert(values={c: f"s.{c}" for c in versions.columns})
+        .execute())
 
 
 class GoldBuilder:
@@ -275,7 +259,7 @@ class GoldBuilder:
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_customer"
 
-        merge_scd2(self.spark, versions, table_path, "customer_sk", "customer_id")
+        merge_scd2(self.spark, versions, table_path, "customer_sk")
 
         # Add unknown member
         schema = {f.name: f.dataType for f in self._get_customer_schema().fields}
@@ -313,7 +297,7 @@ class GoldBuilder:
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_seller"
 
-        merge_scd2(self.spark, versions, table_path, "seller_sk", "seller_id")
+        merge_scd2(self.spark, versions, table_path, "seller_sk")
 
         schema = {f.name: f.dataType for f in self._get_seller_schema().fields}
         add_unknown_member(self.spark, table_path, schema, "seller_sk", "seller_id")
