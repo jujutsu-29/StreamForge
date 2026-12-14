@@ -33,8 +33,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-# Email regex constant
-EMAIL_RE = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+# Email regex constant - accepts both raw emails and SHA256 hashes (64 hex chars)
+EMAIL_RE = r'^(?:[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[a-f0-9]{64})$'
 
 
 def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, List[str]],
@@ -52,12 +52,13 @@ def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, L
 
     # 1. Null business keys
     for key in keys:
-        conditions.append(F.col(key).isNull())
-        reasons.append("null_business_key")
+        if key in df.columns:
+            conditions.append(F.col(key).isNull())
+            reasons.append("null_business_key")
 
     # 2. Null required fields (excluding business keys already checked)
     for field in required:
-        if field not in keys:
+        if field not in keys and field in df.columns:
             conditions.append(F.col(field).isNull())
             reasons.append("null_required_field")
 
@@ -72,7 +73,7 @@ def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, L
         reasons.append("invalid_status")
 
     # 6. Non-positive amounts
-    amount_fields = ['price', 'total', 'amount', 'unit_price', 'total_price']
+    amount_fields = ['price', 'total', 'amount', 'unit_price', 'total_price', 'base_price', 'line_total']
     for field in amount_fields:
         if field in df.columns:
             conditions.append(F.col(field) <= 0)
@@ -117,7 +118,7 @@ def split_valid_invalid(df: DataFrame, conditions: List[F.Column], reasons: List
 
 
 # Rule constants for unit testing
-EMAIL_RE = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+EMAIL_RE = r'^(?:[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[a-f0-9]{64})$'
 
 BUSINESS_KEYS = {
     'customers': ['customer_id'],
@@ -130,22 +131,24 @@ BUSINESS_KEYS = {
     'seller_verification': ['verification_id'],
 }
 
+# Only truly required fields (business keys + truly non-nullable fields)
+# Must match actual Silver table column names and have data
 REQUIRED_FIELDS = {
-    'customers': ['customer_id', 'email', 'created_at'],
-    'sellers': ['seller_id', 'email', 'business_name', 'created_at'],
-    'products': ['product_id', 'seller_id', 'name', 'price', 'created_at'],
-    'orders': ['order_id', 'customer_id', 'order_ts', 'status', 'total'],
-    'order_items': ['order_item_id', 'order_id', 'product_id', 'seller_id', 'quantity', 'unit_price', 'total_price', 'created_at'],
-    'payments': ['payment_id', 'order_id', 'customer_id', 'payment_ts', 'amount', 'currency', 'status'],
-    'refunds': ['refund_id', 'order_id', 'payment_id', 'refund_ts', 'amount', 'currency', 'status'],
-    'seller_verification': ['verification_id', 'seller_id', 'verification_ts', 'stage'],
+    'customers': ['customer_id', 'email'],
+    'sellers': ['seller_id', 'email'],
+    'products': ['product_id', 'name', 'base_price'],
+    'orders': ['order_id', 'status', 'total'],
+    'order_items': ['order_item_id', 'order_id', 'product_id', 'quantity', 'unit_price'],
+    'payments': ['payment_id', 'order_id', 'amount', 'currency', 'status'],
+    'refunds': ['refund_id', 'order_id', 'amount', 'currency', 'status'],
+    'seller_verification': ['verification_id', 'seller_id', 'status'],
 }
 
 VALID_STATUS = {
     'orders': ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled', 'returned'],
     'payments': ['pending', 'completed', 'failed', 'refunded', 'cancelled'],
     'refunds': ['pending', 'approved', 'rejected', 'completed', 'cancelled'],
-    'seller_verification': ['submitted', 'under_review', 'approved', 'rejected'],
+    'seller_verification': ['submitted', 'under_review', 'approved', 'rejected', 'document_checked'],
 }
 
 
@@ -214,8 +217,8 @@ class SilverQuarantine:
             return
 
         merge_condition = " AND ".join([
-            f"target.{k} = source.{k}" for k in keys
-        ] + ["target._kafka_offset = source._kafka_offset", "target._kafka_topic = source._kafka_topic"])
+            f"t.{k} = s.{k}" for k in keys
+        ] + ["t._kafka_offset = s._kafka_offset", "t._kafka_topic = s._kafka_topic"])
 
         if DeltaTable.isDeltaTable(self.spark, table_path):
             target = DeltaTable.forPath(self.spark, table_path)

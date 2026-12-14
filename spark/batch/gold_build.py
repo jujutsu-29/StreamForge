@@ -512,7 +512,7 @@ class GoldBuilder:
 
         fact_df = fact_df.select(
             "verification_sk", "verification_id", "seller_id", "seller_sk", "date_key",
-            "verification_ts", "stage", "documents", "notes", "_gold_ts"
+            "verification_ts", "status", "document_type", "document_number", "verified_by", "_gold_ts"
         )
         logger.info(f"fact_seller_verification: {fact_df.count()} records")
         return fact_df
