@@ -17,7 +17,7 @@ from datetime import datetime, date
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, LongType, DateType, IntegerType, BooleanType, DoubleType
+from pyspark.sql.types import TimestampType, StringType, LongType, DateType, IntegerType, BooleanType, DoubleType, StructType, StructField
 from pyspark.sql.window import Window
 
 # Add common to path
@@ -242,8 +242,12 @@ class GoldBuilder:
         )
 
         # Apply PII hashing to tracked cols before writing Gold
-        # Hash email, phone
-        def hash_pii(val, salt="streamforge-pii-salt-2026"):
+        # Hash email, phone - salt from env var
+        pii_salt = os.getenv("PII_SALT")
+        if not pii_salt:
+            raise ValueError("PII_SALT environment variable must be set")
+
+        def hash_pii(val, salt=pii_salt):
             if val is None:
                 return None
             import hashlib
@@ -286,8 +290,12 @@ class GoldBuilder:
             bronze_df, key, tracked_cols, ts_col, sk_name, "_kafka_offset"
         )
 
-        # Hash PII
-        hash_udf = F.udf(lambda v, s="streamforge-pii-salt-2026":
+        # Hash PII - salt from env var
+        pii_salt = os.getenv("PII_SALT")
+        if not pii_salt:
+            raise ValueError("PII_SALT environment variable must be set")
+
+        hash_udf = F.udf(lambda v, s=pii_salt:
                          None if v is None else __import__('hashlib').sha256(f"{s}:{v}".encode()).hexdigest(), StringType())
         for col in ["email", "phone", "bank_account"]:
             if col in versions.columns:
@@ -314,9 +322,9 @@ class GoldBuilder:
             logger.warning("No Silver product data")
             return self.spark.createDataFrame([], self._get_product_schema())
 
-        # Stable SK: hash of product_id
+        # Stable SK: hash of product_id - use smaller seed that fits in 64-bit signed int
         source_df = silver_df.withColumn("product_sk",
-            F.xxhash64(F.col("product_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+            F.xxhash64(F.col("product_id"), F.lit(12345)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
 
         source_df = source_df.select(
@@ -401,7 +409,7 @@ class GoldBuilder:
 
         # Stable surrogate key
         fact_df = fact_df.withColumn("order_sk",
-            F.xxhash64(F.col("order_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+            F.xxhash64(F.col("order_id"), F.lit(12345)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
 
         fact_df = fact_df.select(
@@ -434,7 +442,7 @@ class GoldBuilder:
         fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
         fact_df = fact_df.withColumn("payment_sk",
-            F.xxhash64(F.col("payment_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+            F.xxhash64(F.col("payment_id"), F.lit(12345)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
 
         fact_df = fact_df.select(
@@ -467,7 +475,7 @@ class GoldBuilder:
         fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
         fact_df = fact_df.withColumn("refund_sk",
-            F.xxhash64(F.col("refund_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+            F.xxhash64(F.col("refund_id"), F.lit(12345)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
 
         fact_df = fact_df.select(
@@ -499,7 +507,7 @@ class GoldBuilder:
         fact_df = fact_df.withColumn("date_key", F.coalesce(F.col("date_key"), F.lit(-1)))
 
         fact_df = fact_df.withColumn("verification_sk",
-            F.xxhash64(F.col("verification_id"), F.lit(0x9e3779b97f4a7c15)).cast(LongType())
+            F.xxhash64(F.col("verification_id"), F.lit(12345)).cast(LongType())
         ).withColumn("_gold_ts", F.current_timestamp())
 
         fact_df = fact_df.select(
@@ -697,22 +705,28 @@ def main():
 def add_unknown_member(spark: SparkSession, path: str, schema: Dict, sk_name: str, key_col: str) -> None:
     """Insert unknown member (-1) if not exists."""
     from delta.tables import DeltaTable
+    from pyspark.sql import Row
+    from pyspark.sql.types import StructType, TimestampType
+    from datetime import datetime
 
     if not DeltaTable.isDeltaTable(spark, path):
         return
 
-    # Build unknown row
+    # Build unknown row with explicit types
     unknown_data = {sk_name: -1, key_col: "UNKNOWN"}
     for field, dtype in schema.items():
         if field not in [sk_name, key_col]:
             unknown_data[field] = None
 
-    # Set SCD2 fields for unknown
-    unknown_data["valid_from"] = "1900-01-01 00:00:00"
+    # Set SCD2 fields for unknown - use proper datetime object
+    unknown_data["valid_from"] = datetime(1900, 1, 1, 0, 0, 0)
     unknown_data["valid_to"] = None
     unknown_data["is_current"] = True
 
-    unknown_df = spark.createDataFrame([unknown_data])
+    # Create DataFrame with explicit schema
+    from pyspark.sql.types import StructType
+    schema_obj = StructType([StructField(k, v, True) for k, v in schema.items()])
+    unknown_df = spark.createDataFrame([Row(**unknown_data)], schema=schema_obj)
 
     target = DeltaTable.forPath(spark, path)
     target.alias("t").merge(

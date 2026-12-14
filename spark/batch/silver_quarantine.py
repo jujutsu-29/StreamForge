@@ -206,10 +206,10 @@ class SilverQuarantine:
         if "_reject_reason" in q_df.columns:
             q_df = q_df.drop("_reject_reason")
 
-        # Idempotent MERGE on (topic, business key, _kafka_offset)
+        # Idempotent MERGE on (topic, business key, _kafka_offset) - always MERGE
         keys = BUSINESS_KEYS.get(topic, [])
         if not keys:
-            logger.warning(f"No business keys for {topic}, appending quarantine")
+            logger.warning(f"No business keys for {topic}, using append (no MERGE possible)")
             q_df.write.format("delta").mode("append").option("mergeSchema", "true").save(table_path)
             return
 

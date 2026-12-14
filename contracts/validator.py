@@ -31,13 +31,18 @@ class ContractValidator:
         self.spark = None
 
     def create_spark_session(self) -> SparkSession:
-        """Create Spark session with Delta Lake support."""
+        """Create Spark session with Delta Lake and S3 support."""
         self.spark = SparkSession.builder \
             .appName("contract-validator") \
             .master("local[2]") \
             .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension") \
             .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog") \
-            .config("spark.jars.packages", "io.delta:delta-spark_2.12:3.2.0") \
+            .config("spark.jars.packages", "io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470") \
+            .config("spark.hadoop.fs.s3a.endpoint", "http://localstack:4566") \
+            .config("spark.hadoop.fs.s3a.access.key", "test") \
+            .config("spark.hadoop.fs.s3a.secret.key", "test") \
+            .config("spark.hadoop.fs.s3a.path.style.access", "true") \
+            .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem") \
             .getOrCreate()
         self.spark.sparkContext.setLogLevel("WARN")
         return self.spark
