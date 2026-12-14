@@ -104,24 +104,39 @@ def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str) -> 
         sk: surrogate key column name
     """
     from delta.tables import DeltaTable
+    from pyspark.sql import functions as F
 
     if not DeltaTable.isDeltaTable(spark, path):
+        # Add _gold_ts if not present
+        if "_gold_ts" not in versions.columns:
+            versions = versions.withColumn("_gold_ts", F.current_timestamp())
         versions.write.format("delta").mode("overwrite").save(path)
         return
 
     target = DeltaTable.forPath(spark, path)
 
-    # Build update set: only valid_to and is_current can change
+    # Ensure target has _gold_ts column
+    target_df = target.toDF()
+    if "_gold_ts" not in target_df.columns:
+        # Target exists but doesn't have _gold_ts, need to add it first
+        from delta.tables import DeltaTable
+        # Read and rewrite with _gold_ts
+        target_df = target_df.withColumn("_gold_ts", F.current_timestamp())
+        target_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(path)
+        target = DeltaTable.forPath(spark, path)
+
+    # Build update set: valid_to, is_current, and _gold_ts can change
     update_set = {
         "valid_to": f"s.valid_to",
         "is_current": f"s.is_current",
+        "_gold_ts": f"s._gold_ts",
     }
 
     # MERGE on surrogate key
     (target.alias("t")
         .merge(versions.alias("s"), f"t.{sk} = s.{sk}")
         .whenMatchedUpdate(
-            condition=f"NOT (t.valid_to <=> s.valid_to) OR t.is_current != s.is_current",
+            condition=f"NOT (t.valid_to <=> s.valid_to) OR t.is_current != s.is_current OR NOT (t._gold_ts <=> s._gold_ts)",
             set=update_set
         )
         .whenNotMatchedInsert(values={c: f"s.{c}" for c in versions.columns})
@@ -258,6 +273,10 @@ class GoldBuilder:
             if col in versions.columns:
                 versions = versions.withColumn(col, hash_udf(F.col(col)))
 
+        # Add _gold_ts column if not present (required for merge_scd2)
+        if "_gold_ts" not in versions.columns:
+            versions = versions.withColumn("_gold_ts", F.current_timestamp())
+
         # Write via idempotent MERGE
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")
@@ -300,6 +319,10 @@ class GoldBuilder:
         for col in ["email", "phone", "bank_account"]:
             if col in versions.columns:
                 versions = versions.withColumn(col, hash_udf(F.col(col)))
+
+        # Add _gold_ts column if not present (required for merge_scd2)
+        if "_gold_ts" not in versions.columns:
+            versions = versions.withColumn("_gold_ts", F.current_timestamp())
 
         delta_config = get_delta_config()
         base_path = delta_config["path"].replace("bronze", "gold")

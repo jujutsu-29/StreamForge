@@ -154,19 +154,22 @@ class TestSCD2:
             StructField("valid_to", TimestampType(), True),
             StructField("is_current", BooleanType(), True),
             StructField("customer_sk", LongType(), True),
+            StructField("_gold_ts", TimestampType(), True),
         ])
         # ALL versions including the NEW one (full rebuild pattern like gold_build)
         # Note: the OLD v2 now gets valid_to set to new version's valid_from
+        # All versions must include _gold_ts column
+        gold_ts = datetime.now()
         all_versions = [
             Row(customer_id="C1", email="a@b.com", phone="555-0001", city="NYC",
                 valid_from=base_time, valid_to=base_time + timedelta(days=10),
-                is_current=False, customer_sk=1001),
+                is_current=False, customer_sk=1001, _gold_ts=gold_ts),
             Row(customer_id="C1", email="a@b.com", phone="555-0001", city="LA",
                 valid_from=base_time + timedelta(days=10), valid_to=base_time + timedelta(days=20),
-                is_current=False, customer_sk=1002),  # OLD v2 now CLOSED
+                is_current=False, customer_sk=1002, _gold_ts=gold_ts),  # OLD v2 now CLOSED
             Row(customer_id="C1", email="a@b.com", phone="555-0001", city="SF",
                 valid_from=base_time + timedelta(days=20), valid_to=None,
-                is_current=True, customer_sk=1003),
+                is_current=True, customer_sk=1003, _gold_ts=gold_ts),
         ]
 
         all_versions_df = spark.createDataFrame(all_versions, schema=v2_schema)

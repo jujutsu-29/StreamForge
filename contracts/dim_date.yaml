@@ -4,26 +4,26 @@ description: "Date dimension (SCD1)"
 pii_fields: []
 columns:
   - name: date_key
-    type: INTEGER
+    type: BIGINT
     nullable: false
     description: "YYYYMMDD format"
   - name: date
     type: DATE
     nullable: false
   - name: day
-    type: INTEGER
+    type: BIGINT
     nullable: true
   - name: month
-    type: INTEGER
+    type: BIGINT
     nullable: true
   - name: quarter
-    type: INTEGER
+    type: BIGINT
     nullable: true
   - name: year
-    type: INTEGER
+    type: BIGINT
     nullable: true
   - name: day_of_week
-    type: INTEGER
+    type: BIGINT
     nullable: true
   - name: day_name
     type: STRING
@@ -35,5 +35,5 @@ columns:
     type: BOOLEAN
     nullable: true
   - name: week_of_year
-    type: INTEGER
+    type: BIGINT
     nullable: true

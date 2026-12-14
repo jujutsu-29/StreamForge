@@ -23,7 +23,7 @@ columns:
     nullable: true
     description: "FK to dim_customer (point-in-time join)"
   - name: date_key
-    type: INTEGER
+    type: BIGINT
     nullable: true
     description: "FK to dim_date"
   - name: refund_ts

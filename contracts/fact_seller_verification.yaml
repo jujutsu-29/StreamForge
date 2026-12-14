@@ -20,19 +20,22 @@ columns:
     nullable: true
     description: "FK to dim_seller (point-in-time join)"
   - name: date_key
-    type: INTEGER
+    type: BIGINT
     nullable: true
     description: "FK to dim_date"
   - name: verification_ts
     type: TIMESTAMP
     nullable: true
-  - name: stage
+  - name: status
     type: STRING
     nullable: true
-  - name: documents
+  - name: document_type
     type: STRING
     nullable: true
-  - name: notes
+  - name: document_number
+    type: STRING
+    nullable: true
+  - name: verified_by
     type: STRING
     nullable: true
   - name: _gold_ts
