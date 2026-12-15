@@ -1,0 +1,50 @@
+table: fact_payments
+owner: data-engineering
+description: "Payment fact table with point-in-time SCD2 joins"
+pii_fields: []
+grain: "One row per payment transaction (payment_id) with point-in-time customer SCD2 join"
+columns:
+  - name: payment_sk
+    type: BIGINT
+    nullable: false
+    description: "Surrogate key (xxhash64 of payment_id + salt)"
+  - name: payment_id
+    type: STRING
+    nullable: false
+    description: "Business key"
+  - name: order_id
+    type: STRING
+    nullable: true
+  - name: customer_sk
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_customer (point-in-time join)"
+  - name: date_key
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_date"
+  - name: payment_ts
+    type: TIMESTAMP
+    nullable: true
+  - name: amount
+    type: DOUBLE
+    nullable: true
+  - name: currency
+    type: STRING
+    nullable: true
+  - name: method
+    type: STRING
+    nullable: true
+  - name: status
+    type: STRING
+    nullable: true
+  - name: processor
+    type: STRING
+    nullable: true
+  - name: processor_txn_id
+    type: STRING
+    nullable: true
+  - name: _gold_ts
+    type: TIMESTAMP
+    nullable: true
+    description: "Gold layer processing timestamp"

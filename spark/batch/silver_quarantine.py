@@ -72,16 +72,16 @@ def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, L
         conditions.append(~F.col('status').isin(status_vals))
         reasons.append("invalid_status")
 
-    # 6. Non-positive amounts
+    # 6. Non-positive amounts (only check if field is not null)
     amount_fields = ['price', 'total', 'amount', 'unit_price', 'total_price', 'base_price', 'line_total']
     for field in amount_fields:
         if field in df.columns:
-            conditions.append(F.col(field) <= 0)
+            conditions.append(F.col(field).isNotNull() & (F.col(field) <= 0))
             reasons.append("non_positive_amount")
 
     # 7. Non-positive quantity
     if 'quantity' in df.columns:
-        conditions.append(F.col('quantity') <= 0)
+        conditions.append(F.col('quantity').isNotNull() & (F.col('quantity') <= 0))
         reasons.append("non_positive_quantity")
 
     return conditions, reasons

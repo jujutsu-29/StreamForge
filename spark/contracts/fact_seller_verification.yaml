@@ -1,0 +1,44 @@
+table: fact_seller_verification
+owner: data-engineering
+description: "Seller verification fact table with point-in-time SCD2 joins"
+pii_fields: []
+grain: "One row per seller verification event (verification_id) with point-in-time seller SCD2 join"
+columns:
+  - name: verification_sk
+    type: BIGINT
+    nullable: false
+    description: "Surrogate key (xxhash64 of verification_id + salt)"
+  - name: verification_id
+    type: STRING
+    nullable: false
+    description: "Business key"
+  - name: seller_id
+    type: STRING
+    nullable: true
+  - name: seller_sk
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_seller (point-in-time join)"
+  - name: date_key
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_date"
+  - name: verification_ts
+    type: TIMESTAMP
+    nullable: true
+  - name: status
+    type: STRING
+    nullable: true
+  - name: document_type
+    type: STRING
+    nullable: true
+  - name: document_number
+    type: STRING
+    nullable: true
+  - name: verified_by
+    type: STRING
+    nullable: true
+  - name: _gold_ts
+    type: TIMESTAMP
+    nullable: true
+    description: "Gold layer processing timestamp"

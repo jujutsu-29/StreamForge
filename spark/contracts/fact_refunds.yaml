@@ -1,0 +1,47 @@
+table: fact_refunds
+owner: data-engineering
+description: "Refund fact table with point-in-time SCD2 joins"
+pii_fields: []
+grain: "One row per refund transaction (refund_id) with point-in-time customer SCD2 join"
+columns:
+  - name: refund_sk
+    type: BIGINT
+    nullable: false
+    description: "Surrogate key (xxhash64 of refund_id + salt)"
+  - name: refund_id
+    type: STRING
+    nullable: false
+    description: "Business key"
+  - name: order_id
+    type: STRING
+    nullable: true
+  - name: payment_id
+    type: STRING
+    nullable: true
+  - name: customer_sk
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_customer (point-in-time join)"
+  - name: date_key
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_date"
+  - name: refund_ts
+    type: TIMESTAMP
+    nullable: true
+  - name: amount
+    type: DOUBLE
+    nullable: true
+  - name: currency
+    type: STRING
+    nullable: true
+  - name: status
+    type: STRING
+    nullable: true
+  - name: reason
+    type: STRING
+    nullable: true
+  - name: _gold_ts
+    type: TIMESTAMP
+    nullable: true
+    description: "Gold layer processing timestamp"

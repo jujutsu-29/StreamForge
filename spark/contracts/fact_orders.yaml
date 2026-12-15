@@ -1,0 +1,57 @@
+table: fact_orders
+owner: data-engineering
+description: "Order fact table with point-in-time SCD2 joins"
+pii_fields: []
+grain: "One row per order (order_id) with point-in-time customer/seller SCD2 joins"
+columns:
+  - name: order_sk
+    type: BIGINT
+    nullable: false
+    description: "Surrogate key (xxhash64 of order_id + salt)"
+  - name: order_id
+    type: STRING
+    nullable: false
+    description: "Business key"
+  - name: customer_sk
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_customer (point-in-time join)"
+  - name: seller_sk
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_seller (point-in-time join)"
+  - name: date_key
+    type: BIGINT
+    nullable: true
+    description: "FK to dim_date"
+  - name: order_ts
+    type: TIMESTAMP
+    nullable: true
+  - name: status
+    type: STRING
+    nullable: true
+  - name: currency
+    type: STRING
+    nullable: true
+  - name: subtotal
+    type: DOUBLE
+    nullable: true
+  - name: tax
+    type: DOUBLE
+    nullable: true
+  - name: shipping
+    type: DOUBLE
+    nullable: true
+  - name: total
+    type: DOUBLE
+    nullable: true
+  - name: line_item_count
+    type: BIGINT
+    nullable: true
+  - name: items_total
+    type: DOUBLE
+    nullable: true
+  - name: _gold_ts
+    type: TIMESTAMP
+    nullable: true
+    description: "Gold layer processing timestamp"
