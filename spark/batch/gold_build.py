@@ -12,13 +12,12 @@ Unknown member: sk = -1 for all dimensions.
 import os
 import sys
 import logging
-from typing import Dict, List, Optional
-from datetime import datetime, date
+from typing import Dict, List
+from datetime import datetime
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, LongType, DateType, IntegerType, BooleanType, DoubleType, StructType, StructField
-from pyspark.sql.window import Window
+from pyspark.sql.types import TimestampType, StringType, LongType, IntegerType, BooleanType, DoubleType, StructType, StructField
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -85,7 +84,7 @@ def build_scd2_versions(df: DataFrame, key: str, tracked_cols: List[str], ts_col
     return v.select(*output_cols)
 
 
-def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str) -> None:
+def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str, full_history=False) -> None:
     """
     Idempotent MERGE for SCD2 dimension.
 
@@ -127,20 +126,23 @@ def merge_scd2(spark: SparkSession, versions: DataFrame, path: str, sk: str) -> 
 
     # Build update set: valid_to, is_current, and _gold_ts can change
     update_set = {
-        "valid_to": f"s.valid_to",
-        "is_current": f"s.is_current",
-        "_gold_ts": f"s._gold_ts",
+        "valid_to": "s.valid_to",
+        "is_current": "s.is_current",
+        "_gold_ts": "s._gold_ts",
     }
 
     # MERGE on surrogate key
-    (target.alias("t")
+    merge = (target.alias("t")
         .merge(versions.alias("s"), f"t.{sk} = s.{sk}")
         .whenMatchedUpdate(
-            condition=f"NOT (t.valid_to <=> s.valid_to) OR t.is_current != s.is_current OR NOT (t._gold_ts <=> s._gold_ts)",
+            condition="NOT (t.valid_to <=> s.valid_to) OR t.is_current != s.is_current OR NOT (t._gold_ts <=> s._gold_ts)",
             set=update_set
         )
         .whenNotMatchedInsert(values={c: f"s.{c}" for c in versions.columns})
-        .execute())
+    )
+    if full_history:
+        merge = merge.whenNotMatchedBySourceDelete(condition=f"t.{sk} != -1")
+    merge.execute()
 
 
 class GoldBuilder:
@@ -205,7 +207,8 @@ class GoldBuilder:
     def build_dim_date(self) -> DataFrame:
         logger.info("Building dim_date (SCD1)...")
         from datetime import timedelta
-        ref_date = datetime(2026, 1, 1).date()
+        # Generated orders include historical and late events before 2026.
+        ref_date = datetime(2020, 1, 1).date()
         end_date = datetime(2030, 12, 31).date()
         dates = []
         current = ref_date
@@ -231,7 +234,8 @@ class GoldBuilder:
         """Build dim_customer SCD2 from Bronze version history."""
         logger.info("Building dim_customer (SCD2 from Bronze)...")
 
-        bronze_df = self.read_bronze("customers")
+        from batch.silver_quarantine import validated_rows
+        bronze_df, _ = validated_rows(self.read_bronze("customers"), "customers")
         if bronze_df.count() == 0:
             logger.warning("No Bronze customer data")
             return self.spark.createDataFrame([], self._get_customer_schema())
@@ -282,7 +286,7 @@ class GoldBuilder:
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_customer"
 
-        merge_scd2(self.spark, versions, table_path, "customer_sk")
+        merge_scd2(self.spark, versions, table_path, "customer_sk", full_history=True)
 
         # Add unknown member
         schema = {f.name: f.dataType for f in self._get_customer_schema().fields}
@@ -294,7 +298,8 @@ class GoldBuilder:
 
     def build_dim_seller(self) -> DataFrame:
         logger.info("Building dim_seller (SCD2 from Bronze)...")
-        bronze_df = self.read_bronze("sellers")
+        from batch.silver_quarantine import validated_rows
+        bronze_df, _ = validated_rows(self.read_bronze("sellers"), "sellers")
         if bronze_df.count() == 0:
             logger.warning("No Bronze seller data")
             return self.spark.createDataFrame([], self._get_seller_schema())
@@ -328,7 +333,7 @@ class GoldBuilder:
         base_path = delta_config["path"].replace("bronze", "gold")
         table_path = f"{base_path}/dim_seller"
 
-        merge_scd2(self.spark, versions, table_path, "seller_sk")
+        merge_scd2(self.spark, versions, table_path, "seller_sk", full_history=True)
 
         schema = {f.name: f.dataType for f in self._get_seller_schema().fields}
         add_unknown_member(self.spark, table_path, schema, "seller_sk", "seller_id")
@@ -398,28 +403,19 @@ class GoldBuilder:
             "left"
         ).select("o.*", F.col("c.customer_sk").alias("customer_sk"))
 
-        # Point-in-time join to seller SCD2 via order_items
-        if order_items_df.count() > 0:
-            oi_seller = order_items_df.groupBy("order_id").agg(F.first("seller_id").alias("seller_id"))
-            fact_df = fact_df.alias("f").join(
-                oi_seller.alias("oi"),
-                F.col("f.order_id") == F.col("oi.order_id"),
-                "left"
-            ).join(
-                dim_seller.alias("s"),
-                (F.col("oi.seller_id") == F.col("s.seller_id")) &
-                (F.col("f.order_ts") >= F.col("s.valid_from")) &
-                ((F.col("s.valid_to").isNull()) | (F.col("f.order_ts") < F.col("s.valid_to"))),
-                "left"
-            ).select("f.*", F.col("s.seller_sk").alias("seller_sk"))
-
-            oi_agg = order_items_df.groupBy("order_id").agg(
-                F.count("order_item_id").alias("line_item_count"),
-                F.sum("total_price").alias("items_total")
-            )
-            fact_df = fact_df.join(oi_agg, "order_id", "left")
-        else:
-            fact_df = fact_df.withColumn("seller_sk", F.lit(-1).cast(LongType()))
+        # The order carries the seller. Items only provide line-level amounts.
+        fact_df = fact_df.alias("f").join(
+            dim_seller.alias("s"),
+            (F.col("f.seller_id") == F.col("s.seller_id")) &
+            (F.col("f.order_ts") >= F.col("s.valid_from")) &
+            (F.col("s.valid_to").isNull() | (F.col("f.order_ts") < F.col("s.valid_to"))),
+            "left"
+        ).select("f.*", "s.seller_sk")
+        oi_agg = order_items_df.groupBy("order_id").agg(
+            F.count("order_item_id").alias("line_item_count"),
+            F.sum("total_price").alias("items_total")
+        )
+        fact_df = fact_df.join(oi_agg, "order_id", "left")
 
         # Unknown member fallback
         fact_df = fact_df.withColumn("customer_sk", F.coalesce(F.col("customer_sk"), F.lit(-1)))
@@ -485,6 +481,13 @@ class GoldBuilder:
         dim_customer = self.read_gold("dim_customer")
         dim_date = self.read_gold("dim_date")
 
+        # Refund events identify the order but may omit its customer.
+        customers = self.read_silver("orders").select(
+            "order_id", F.col("customer_id").alias("order_customer_id")
+        )
+        refunds_df = refunds_df.join(customers, "order_id", "left").withColumn(
+            "customer_id", F.coalesce("customer_id", "order_customer_id")
+        )
         fact_df = refunds_df.alias("r").join(
             dim_customer.alias("c"),
             (F.col("r.customer_id") == F.col("c.customer_id")) &
@@ -729,7 +732,7 @@ def add_unknown_member(spark: SparkSession, path: str, schema: Dict, sk_name: st
     """Insert unknown member (-1) if not exists."""
     from delta.tables import DeltaTable
     from pyspark.sql import Row
-    from pyspark.sql.types import StructType, TimestampType
+    from pyspark.sql.types import StructType
     from datetime import datetime
 
     if not DeltaTable.isDeltaTable(spark, path):
@@ -747,7 +750,6 @@ def add_unknown_member(spark: SparkSession, path: str, schema: Dict, sk_name: st
     unknown_data["is_current"] = True
 
     # Create DataFrame with explicit schema
-    from pyspark.sql.types import StructType
     schema_obj = StructType([StructField(k, v, True) for k, v in schema.items()])
     unknown_df = spark.createDataFrame([Row(**unknown_data)], schema=schema_obj)
 

@@ -15,14 +15,13 @@ from datetime import datetime, timedelta
 import pytest
 from pyspark.sql import SparkSession, Row
 from pyspark.sql import functions as F
-from pyspark.sql.types import *
+
 
 # Add project paths
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark', 'batch'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark', 'common'))
 
 from silver_build import SilverBuilder
-from gold_build import build_scd2_versions, merge_scd2
 
 
 @pytest.fixture(scope="session")
@@ -52,8 +51,9 @@ class TestSilverWatermark:
     """Test Silver watermark logic (Fix 1)."""
 
     @pytest.fixture(autouse=True)
-    def setup(self, spark, temp_dir):
+    def setup(self, spark, temp_dir, monkeypatch):
         """Setup for each test - create fresh Bronze/Silver dirs but reuse temp_dir."""
+        monkeypatch.setenv("PII_SALT", "watermark-test-only")
         self.spark = spark
         self.temp_dir = temp_dir
         self.bronze_path = os.path.join(temp_dir, "bronze", "customers")
@@ -140,3 +140,25 @@ class TestSilverWatermark:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+def test_silver_masks_contacts_before_write(spark, monkeypatch):
+    import hashlib
+
+    monkeypatch.setenv("PII_SALT", "test-only")
+    raw = spark.createDataFrame([("bad-email", None)], "email string, phone string")
+    row = SilverBuilder().add_silver_metadata(raw, "customers").first()
+    assert row.email == hashlib.sha256(b"test-only:bad-email").hexdigest()
+    assert row.phone is None
+    assert row._malformed_email
+
+
+def test_reconciliation_rejects_loss_even_with_perfect_deduplication(spark, monkeypatch):
+    from silver_recon import SilverReconciliation
+
+    monkeypatch.delenv("KAFKA_STARTING_OFFSETS", raising=False)
+    batch = spark.createDataFrame([("order1",)], "order_id string")
+    report = SilverReconciliation().verify_full_pipeline(
+        "orders", 2, batch, batch, batch, batch.limit(0)
+    )
+    assert report["silver_ok"]
+    assert report["status"] == "FAIL"

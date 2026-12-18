@@ -5,11 +5,11 @@ Runs on small local Spark.
 """
 
 import os
+import re
 import sys
 import pytest
 from pyspark.sql import SparkSession, Row
 from pyspark.sql import functions as F
-from pyspark.sql.types import StringType, StructType, StructField, TimestampType, LongType
 
 # Add project paths
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark'))
@@ -85,7 +85,6 @@ def test_email_regex():
         assert not re.match(email_regex, email), f"Should NOT match: {email}"
 
 
-import re
 
 # ============================================================
 # Test: Deduplication Logic (from silver_build.py)
@@ -142,7 +141,6 @@ def test_null_business_key_rejected(spark):
     ]
     df = spark.createDataFrame(data)
 
-    keys = ['customer_id']
     condition = F.col("customer_id").isNull()
     quarantine = df.filter(condition)
     clean = df.filter(~condition)

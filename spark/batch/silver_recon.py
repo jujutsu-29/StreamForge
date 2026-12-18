@@ -2,7 +2,7 @@
 """
 StreamForge Silver Reconciliation - Full pipeline verification per run.
 Compares: source (generated CSV) -> Bronze -> Silver -> Gold -> Quarantine.
-Exits non-zero if delta is outside documented tolerance (5%).
+Requires exact publication, deduplication and Gold business counts.
 """
 
 import os
@@ -52,9 +52,6 @@ class SilverReconciliation:
             'seller_verification': ['verification_id'],
         }
 
-        # Tolerance for delta (percentage) - documented per pipeline
-        self.tolerance_pct = 0.50  # 50% tolerance (documented: source->bronze->silver delta can be up to 50% due to injected defects/duplicates)
-
     def create_spark_session(self) -> SparkSession:
         """Create Spark session with Delta Lake and S3 support."""
         s3_config = get_s3_config()
@@ -72,10 +69,13 @@ class SilverReconciliation:
         """Read generated CSV count for source."""
         csv_path = f"/opt/data/generated/{topic}.csv"
         if topic == 'seller_verification':
-            csv_path = f"/opt/data/generated/seller_verifications.csv"
+            csv_path = "/opt/data/generated/seller_verifications.csv"
 
         try:
             df = self.spark.read.option("header", "true").csv(csv_path)
+            # The producer omits explicit duplicate-marker rows.
+            if "_is_duplicate" in df.columns:
+                df = df.filter(~F.coalesce(F.col("_is_duplicate").cast("boolean"), F.lit(False)))
             count = df.count()
             logger.info(f"Source {topic}: {count} records")
             return count
@@ -146,6 +146,8 @@ class SilverReconciliation:
         if not keys:
             return bronze_df.count()
 
+        from batch.silver_quarantine import validated_rows
+        bronze_df, _ = validated_rows(bronze_df, topic)
         # Count distinct business keys
         distinct_count = bronze_df.select(*keys).distinct().count()
         return distinct_count
@@ -188,57 +190,75 @@ class SilverReconciliation:
 
     def verify_full_pipeline(self, topic: str, source_count: int, bronze_df: DataFrame,
                               silver_df: DataFrame, gold_df: DataFrame, quarantine_df: DataFrame) -> Dict:
-        """Verify full pipeline: source -> bronze -> silver -> gold + quarantine.
-
-        Documented tolerances (5%):
-        - source -> bronze: <= 5% (producer losses)
-        - bronze -> silver: <= 5% (deduplication + quarantine losses)
-        - silver -> gold: approximate (joins, SCD2 filtering)
-        """
+        """Compare the generated batch with its Kafka offsets and all persisted business keys."""
         bronze_count = bronze_df.count()
         silver_count = silver_df.count()
         gold_count = gold_df.count()
         quarantine_count = quarantine_df.count()
+        expected_silver = self.calculate_expected_silver(bronze_df, topic)
 
-        # Calculate deltas
-        # Bronze SHOULD have MORE records than source (duplicates + late events) - this is EXPECTED
-        bronze_delta = bronze_count - source_count
-        # Silver should be close to Source (after deduplication removes duplicates)
-        silver_delta = silver_count - source_count
-        # Gold delta is approximate (due to joins, SCD2)
-        gold_delta = silver_count - gold_count
-
-        # Tolerance check - documented per pipeline
-        # Bronze delta is EXPECTED to be large (duplicates injected) - always OK if >= source
-        bronze_ok = bronze_delta >= 0
-        # Silver should be close to Source (after deduplication)
-        silver_delta_pct = abs(silver_delta) / source_count if source_count > 0 else 0
-
-        max_delta_pct = self.tolerance_pct
-
-        bronze_ok = bronze_delta >= 0
-        silver_ok = silver_delta_pct <= self.tolerance_pct
+        # Bronze retains earlier runs. Only compare this publication with source.
+        offsets = os.getenv("KAFKA_STARTING_OFFSETS", "")
+        saved = "/opt/data/generated/kafka_offsets.json"
+        if not offsets and os.path.isfile(saved):
+            with open(saved) as stream:
+                offsets = stream.read()
+        if offsets.startswith("{"):
+            start = json.loads(offsets)[topic]
+            lower_bounds = self.spark.createDataFrame(
+                [(int(k), int(v)) for k, v in start.items()], ["_kafka_partition", "_start"]
+            )
+            published = bronze_df.join(F.broadcast(lower_bounds), "_kafka_partition").filter(
+                F.col("_kafka_offset") >= F.col("_start")
+            ).count()
+        else:
+            published = bronze_count
+        bronze_delta = published - source_count
+        silver_delta = silver_count - expected_silver
+        orphan_count = 0
+        if topic == "order_items":
+            # Items for rejected orders stay in Silver but cannot roll up into Gold.
+            orphan_count = silver_df.join(self.read_silver("orders").select("order_id"),
+                                          "order_id", "left_anti").count()
+            gold_count = gold_df.agg(F.sum("line_item_count")).first()[0] or 0
+        elif topic in ("customers", "sellers"):
+            key = self.business_keys[topic][0]
+            gold_count = gold_df.filter(F.col("is_current") & (F.col(key) != "UNKNOWN")).count()
+        gold_delta = silver_count - gold_count - orphan_count
+        bronze_delta_pct = abs(bronze_delta) / max(source_count, 1)
+        silver_delta_pct = abs(silver_delta) / max(expected_silver, 1)
+        bronze_ok = source_count > 0 and bronze_delta == 0
+        from batch.silver_quarantine import validated_rows
+        _, rejected = validated_rows(bronze_df, topic)
+        quarantine_ok = rejected.count() == quarantine_count
+        silver_ok = silver_delta == 0
 
         return {
             "topic": topic,
             "source": source_count,
             "bronze": bronze_count,
+            "published": published,
             "silver": silver_count,
+            "expected_silver": expected_silver,
             "gold": gold_count,
             "quarantine": quarantine_count,
             "bronze_delta": bronze_delta,
+            "bronze_delta_pct": round(bronze_delta_pct * 100, 2),
             "silver_delta": silver_delta,
+            "silver_delta_pct": round(silver_delta_pct * 100, 2),
+            "excluded_order_items": orphan_count,
             "gold_delta": gold_delta,
             "bronze_ok": bronze_ok,
             "silver_ok": silver_ok,
-            "status": "PASS" if (bronze_ok and silver_ok) else "FAIL"
+            "quarantine_ok": quarantine_ok,
+            "status": "PASS" if (bronze_ok and silver_ok and quarantine_ok and gold_delta == 0) else "FAIL"
         }
 
     def generate_report(self, dedup_results: List[Dict], pipeline_results: List[Dict]) -> Dict:
         """Generate full reconciliation report."""
         report = {
             "timestamp": datetime.utcnow().isoformat() + "Z",
-            "tolerance_pct": self.tolerance_pct,
+            "tolerance_pct": 0,
             "deduplication": {},
             "pipeline": {},
             "summary": {
@@ -257,13 +277,6 @@ class SilverReconciliation:
             topic = result["topic"]
             report["deduplication"][topic] = result
 
-            if result["status"] == "PASS":
-                report["summary"]["topics_passed"] += 1
-            elif result["status"] == "FAIL":
-                report["summary"]["topics_failed"] += 1
-            else:
-                report["summary"]["topics_skipped"] += 1
-
         for result in pipeline_results:
             topic = result["topic"]
             report["pipeline"][topic] = result
@@ -274,8 +287,8 @@ class SilverReconciliation:
             report["summary"]["total_gold"] += result.get("gold", 0)
             report["summary"]["total_quarantine"] += result.get("quarantine", 0)
 
-            if result["status"] == "FAIL":
-                report["summary"]["topics_failed"] += 1
+            passed = result["status"] == report["deduplication"][topic]["status"] == "PASS"
+            report["summary"]["topics_passed" if passed else "topics_failed"] += 1
 
         return report
 
@@ -334,14 +347,14 @@ class SilverReconciliation:
             pipeline_results.append(pipeline_result)
 
             status_icon = "✅" if pipeline_result["status"] == "PASS" else ("⚠️" if pipeline_result["status"] == "SKIPPED" else "❌")
-            logger.info(f"{status_icon} {topic}: source={pipeline_result['source']}, bronze={pipeline_result['bronze']}, silver={pipeline_result['silver']}, gold={pipeline_result['gold']}, quarantine={pipeline_result['quarantine']}, status={pipeline_result['status']}")
+            logger.info(f"{status_icon} {topic}: source={pipeline_result['source']}, bronze={pipeline_result['bronze']}, silver={pipeline_result['silver']}, expected_silver={pipeline_result.get('expected_silver', 'N/A')}, gold={pipeline_result['gold']}, quarantine={pipeline_result['quarantine']}, status={pipeline_result['status']}, bronze_delta_pct={pipeline_result.get('bronze_delta_pct', 'N/A')}%, silver_delta_pct={pipeline_result.get('silver_delta_pct', 'N/A')}%")
 
         # Generate and save report
         report = self.generate_report(dedup_results, pipeline_results)
         self.save_report(report)
 
         # Overall status
-        logger.info(f"\n=== Summary ===")
+        logger.info("\n=== Summary ===")
         logger.info(f"Total Source: {report['summary']['total_source']}")
         logger.info(f"Total Bronze: {report['summary']['total_bronze']}")
         logger.info(f"Total Silver: {report['summary']['total_silver']}")

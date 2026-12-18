@@ -10,12 +10,9 @@ Defects: duplicates, late/out-of-order, null FKs, malformed emails, schema drift
 import argparse
 import hashlib
 import json
-import os
 import random
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 from faker import Faker
@@ -315,7 +312,7 @@ class DataGenerator:
                 "order_id": oid,
                 "customer_id": customer_id,
                 "seller_id": seller_id,
-                "order_timestamp": order_time.isoformat(),
+                "order_ts": order_time.isoformat(),
                 "status": status,
                 "currency": "USD",
                 "subtotal": 0.0,  # Will be calculated from items
@@ -354,7 +351,7 @@ class DataGenerator:
                 order_subtotal += line_total
 
                 # Inject duplicate defect
-                if self._maybe_inject_defect("duplicate", "order_items", oiid, order["order_timestamp"], {}, "duplicate_line"):
+                if self._maybe_inject_defect("duplicate", "order_items", oiid, order["order_ts"], {}, "duplicate_line"):
                     # Create a duplicate with same key
                     duplicate = {
                         "order_item_id": oiid,
@@ -363,11 +360,11 @@ class DataGenerator:
                         "quantity": quantity,
                         "unit_price": round(unit_price, 2),
                         "line_total": line_total,
-                        "created_at": order["order_timestamp"],
+                        "created_at": order["order_ts"],
                         "_ingest_ts": self.ingest_ts
                     }
                     self.order_items.append(duplicate)
-                    self._log_defect("duplicate", "order_items", oiid, order["order_timestamp"], "exact_duplicate")
+                    self._log_defect("duplicate", "order_items", oiid, order["order_ts"], "exact_duplicate")
 
                 item = {
                     "order_item_id": oiid,
@@ -376,7 +373,7 @@ class DataGenerator:
                     "quantity": quantity,
                     "unit_price": round(unit_price, 2),
                     "line_total": line_total,
-                    "created_at": order["order_timestamp"],
+                    "created_at": order["order_ts"],
                     "_ingest_ts": self.ingest_ts
                 }
 
@@ -410,7 +407,7 @@ class DataGenerator:
             self.payment_id += 1
 
             # Payment usually happens at or after order
-            order_time = datetime.fromisoformat(order["order_timestamp"])
+            order_time = datetime.fromisoformat(order["order_ts"])
             pay_time = order_time + timedelta(minutes=self.rng.randint(0, 1440))
 
             # Inject late payment
@@ -428,7 +425,7 @@ class DataGenerator:
                 "currency": "USD",
                 "payment_method": self.rng.choice(payment_methods),
                 "status": status,
-                "payment_timestamp": pay_time.isoformat(),
+                "payment_ts": pay_time.isoformat(),
                 "processor_transaction_id": self.fake.uuid4(),
                 "created_at": pay_time.isoformat(),
                 "_ingest_ts": self.ingest_ts
@@ -466,7 +463,7 @@ class DataGenerator:
             rid = f"REF-{self.refund_id:08d}"
             self.refund_id += 1
 
-            order_time = datetime.fromisoformat(order["order_timestamp"])
+            order_time = datetime.fromisoformat(order["order_ts"])
             refund_time = order_time + timedelta(days=self.rng.randint(1, 90))
 
             # Inject refund spike for fraud sellers
@@ -487,7 +484,7 @@ class DataGenerator:
                 "currency": "USD",
                 "reason": self.rng.choice(refund_reasons),
                 "status": status,
-                "refund_timestamp": refund_time.isoformat(),
+                "refund_ts": refund_time.isoformat(),
                 "created_at": refund_time.isoformat(),
                 "_ingest_ts": self.ingest_ts
             }
@@ -531,7 +528,7 @@ class DataGenerator:
                     "status": stage,  # Same as stage for simplicity
                     "documents_submitted": ["id_doc", "bank_statement", "business_license"] if stage == "submitted" else [],
                     "reviewer_notes": self.fake.sentence() if stage in ["document_checked", "approved", "rejected", "flagged"] else "",
-                    "verification_timestamp": stage_time.isoformat(),
+                    "verification_ts": stage_time.isoformat(),
                     "created_at": stage_time.isoformat(),
                     "_ingest_ts": self.ingest_ts
                 }

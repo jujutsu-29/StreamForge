@@ -4,8 +4,7 @@ All schemas match the generated CSV structure.
 """
 
 from pyspark.sql.types import (
-    StructType, StructField, StringType, IntegerType, LongType,
-    DoubleType, BooleanType, TimestampType, DateType
+    StructType, StructField, StringType, IntegerType, DoubleType, BooleanType, TimestampType
 )
 
 
@@ -69,6 +68,7 @@ PRODUCTS_SCHEMA = StructType([
 ORDERS_SCHEMA = StructType([
     StructField("order_id", StringType(), False),
     StructField("customer_id", StringType(), True),
+    StructField("seller_id", StringType(), True),
     StructField("order_ts", TimestampType(), True),
     StructField("status", StringType(), True),
     StructField("currency", StringType(), True),

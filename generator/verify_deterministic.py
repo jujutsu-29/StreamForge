@@ -4,7 +4,6 @@ Verify deterministic generation: same seed produces identical output hash.
 """
 
 import hashlib
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -79,7 +78,7 @@ def main():
     print(f"Hash 2: {hash2}")
 
     # Compare
-    print(f"\n=== Comparison ===")
+    print("\n=== Comparison ===")
     print(f"Hash 1: {hash1}")
     print(f"Hash 2: {hash2}")
 

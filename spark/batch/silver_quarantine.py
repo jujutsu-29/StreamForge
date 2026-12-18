@@ -13,7 +13,6 @@ from typing import Dict, List, Tuple
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, StructType, StructField, BooleanType
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -64,7 +63,8 @@ def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, L
 
     # 3. Malformed email
     if 'email' in df.columns:
-        conditions.append(~F.col('email').rlike(EMAIL_RE))
+        conditions.append(F.col("_malformed_email") if "_malformed_email" in df.columns
+                          else ~F.col("email").rlike(EMAIL_RE))
         reasons.append("malformed_email")
 
     # 5. Invalid status values
@@ -84,13 +84,13 @@ def build_validation_rules(df: DataFrame, topic: str, business_keys: Dict[str, L
         conditions.append(F.col('quantity').isNotNull() & (F.col('quantity') <= 0))
         reasons.append("non_positive_quantity")
 
-    return conditions, reasons
+    return [F.coalesce(c, F.lit(False)) for c in conditions], reasons
 
 
 def split_valid_invalid(df: DataFrame, conditions: List[F.Column], reasons: List[str]) -> Tuple[DataFrame, DataFrame]:
     """Split DataFrame into valid and invalid with reject_reason."""
     if not conditions:
-        return df, df.spark.createDataFrame([], df.schema)
+        return df, df.limit(0)
 
     # Build combined condition
     combined = conditions[0]
@@ -101,19 +101,9 @@ def split_valid_invalid(df: DataFrame, conditions: List[F.Column], reasons: List
     invalid = df.filter(combined)
     valid = df.filter(~combined)
 
-    # Add reject_reason to invalid records
-    if invalid.count() > 0:
-        reason_exprs = [
-            F.when(cond, F.lit(reason)).otherwise(F.lit(""))
-            for cond, reason in zip(conditions, reasons)
-        ]
-        invalid = invalid.withColumn(
-            "_reject_reason",
-            F.concat_ws(";", *reason_exprs)
-        )
-    else:
-        invalid = invalid.withColumn("_reject_reason", F.lit(""))
-
+    invalid = invalid.withColumn("_reject_reason", F.concat_ws(
+        ";", *(F.when(cond, F.lit(reason)) for cond, reason in zip(conditions, reasons))
+    ))
     return valid, invalid
 
 
@@ -136,7 +126,7 @@ BUSINESS_KEYS = {
 REQUIRED_FIELDS = {
     'customers': ['customer_id', 'email'],
     'sellers': ['seller_id', 'email'],
-    'products': ['product_id', 'name', 'base_price'],
+    'products': ['product_id', 'name', 'price'],
     'orders': ['order_id', 'status', 'total'],
     'order_items': ['order_item_id', 'order_id', 'product_id', 'quantity', 'unit_price'],
     'payments': ['payment_id', 'order_id', 'amount', 'currency', 'status'],
@@ -150,6 +140,11 @@ VALID_STATUS = {
     'refunds': ['pending', 'approved', 'rejected', 'completed', 'cancelled'],
     'seller_verification': ['submitted', 'under_review', 'approved', 'rejected', 'document_checked'],
 }
+
+
+def validated_rows(df, topic):
+    rules, reasons = build_validation_rules(df, topic, BUSINESS_KEYS, REQUIRED_FIELDS, VALID_STATUS)
+    return split_valid_invalid(df, rules, reasons)
 
 
 class SilverQuarantine:
@@ -217,8 +212,8 @@ class SilverQuarantine:
             return
 
         merge_condition = " AND ".join([
-            f"t.{k} = s.{k}" for k in keys
-        ] + ["t._kafka_offset = s._kafka_offset", "t._kafka_topic = s._kafka_topic"])
+            f"t.{k} <=> s.{k}" for k in keys
+        ] + ["t._kafka_partition = s._kafka_partition", "t._kafka_offset = s._kafka_offset", "t._kafka_topic = s._kafka_topic"])
 
         if DeltaTable.isDeltaTable(self.spark, table_path):
             target = DeltaTable.forPath(self.spark, table_path)

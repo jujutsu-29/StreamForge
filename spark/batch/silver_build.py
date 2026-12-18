@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, LongType, StructType, StructField, BooleanType
+from pyspark.sql.types import TimestampType, StringType, StructType, StructField
 from pyspark.sql.utils import AnalysisException
 
 # Add common to path
@@ -67,10 +67,10 @@ class SilverBuilder:
             'sellers': 'updated_at',
             'products': 'updated_at',
             'orders': 'updated_at',
-            'order_items': 'updated_at',
-            'payments': 'updated_at',
-            'refunds': 'updated_at',
-            'seller_verification': 'updated_at',
+            'order_items': 'created_at',
+            'payments': 'payment_ts',
+            'refunds': 'refund_ts',
+            'seller_verification': 'verification_ts',
         }
 
         # No _is_deleted column in generator/schemas - soft delete code removed
@@ -190,6 +190,18 @@ class SilverBuilder:
         silver_df = df.withColumn("_silver_ts", current_timestamp()) \
                       .withColumn("_silver_batch_id", lit("batch_" + F.date_format(current_timestamp(), "yyyyMMdd_HHmmss")))
 
+        if topic in ("customers", "sellers"):
+            from batch.silver_quarantine import EMAIL_RE
+            salt = os.environ["PII_SALT"]
+            if not salt:
+                raise ValueError("PII_SALT is required for Silver")
+            # Retain the validation result without storing cleartext in Silver.
+            silver_df = silver_df.withColumn("_malformed_email", ~F.col("email").rlike(EMAIL_RE))
+            for field in ("email", "phone", "bank_account"):
+                if field in silver_df.columns:
+                    silver_df = silver_df.withColumn(
+                        field, F.sha2(F.concat(F.lit(salt + ":"), F.col(field)), 256)
+                    )
         return silver_df
 
     def merge_to_silver(self, df: DataFrame, topic: str, full_refresh: bool = False) -> None:
@@ -247,7 +259,13 @@ class SilverBuilder:
         logger.info(f"=== Processing {topic} (full_refresh={full_refresh}) ===")
 
         # 1. Read Bronze (incremental slice based on _ingest_ts watermark)
-        bronze_df = self.read_bronze(topic, incremental=not full_refresh)
+        start, end = os.getenv("BACKFILL_START"), os.getenv("BACKFILL_END")
+        if bool(start) != bool(end) or (start and (start > end or full_refresh)):
+            raise ValueError("Backfill requires an ordered date range and incremental MERGE")
+        bronze_df = self.read_bronze(topic, incremental=not (full_refresh or start))
+        if start:
+            event_date = F.to_date(self.event_time_cols[topic])
+            bronze_df = bronze_df.filter(event_date.between(start, end))
         bronze_count = bronze_df.count()
 
         if bronze_count == 0:
@@ -263,9 +281,16 @@ class SilverBuilder:
             max_ingest_ts = None
 
         # 3. Deduplicate (uses event_time for ordering)
-        deduped_df = self.deduplicate(bronze_df, topic)
+        from batch.silver_quarantine import SilverQuarantine, validated_rows
+        valid, rejected = validated_rows(bronze_df, topic)
+        rejected_count = rejected.count()
+        if rejected_count:
+            quarantine = SilverQuarantine()
+            quarantine.spark = self.spark
+            quarantine.write_quarantine(self.add_silver_metadata(rejected, topic), topic)
+        deduped_df = self.deduplicate(valid, topic)
         deduped_count = deduped_df.count()
-        duplicates_removed = bronze_count - deduped_count
+        duplicates_removed = bronze_count - rejected_count - deduped_count
 
         # 4. Add Silver metadata
         silver_df = self.add_silver_metadata(deduped_df, topic)
@@ -274,7 +299,7 @@ class SilverBuilder:
         self.merge_to_silver(silver_df, topic, full_refresh=full_refresh)
 
         # 6. ONLY AFTER successful MERGE: update watermark with max _ingest_ts from this slice
-        if max_ingest_ts is not None:
+        if max_ingest_ts is not None and not start:
             self.update_watermark(topic, max_ingest_ts)
 
         # Verify Silver count
@@ -289,7 +314,7 @@ class SilverBuilder:
             "topic": topic,
             "bronze_count": bronze_count,
             "silver_count": silver_count,
-            "duplicates_removed": bronze_count - deduped_count
+            "duplicates_removed": bronze_count - rejected_count - deduped_count
         }
 
     def run(self, topics: List[str] = None, full_refresh: bool = False) -> List[Dict]:

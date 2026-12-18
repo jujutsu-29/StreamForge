@@ -1,4 +1,23 @@
-# StreamForge Verification Matrix
+# StreamForge local verification, December 18, 2026
+
+The following checks supersede the historical matrix below. They ran separately to limit peak memory. Evidence paths are relative to the local, Git-ignored `EVIDENCE/retry/` directory.
+
+| Check | Result | Log |
+|---|---|---|
+| Kafka publication and Bronze | 50,939 rows and 50,939 distinct partition offsets across eight topics | `stream-reconcile.log` |
+| Interrupted driver | Replayed 60 order offsets with no duplicates or gaps after an interruption between the Delta and checkpoint commits | `stream-recovery-test.log` |
+| Silver refresh | 50,203 clean rows, 133 quarantined events and 603 duplicates | `clean-silver.log` |
+| Incremental rerun | Zero new events and all 50,203 existing rows passed validation | `dag-test.log` |
+| Gold | Eight tables including 9,998 orders and 6,208 payments | `clean-gold.log` |
+| Quality DAG | All eight topics reconciled, all eight contracts passed, key checks and PII scan passed | `dag-quality-test.log` |
+| Backfill | Replayed 150 events for December 20–21, 2025 and reconciled eight topics | `dag-backfill-test.log` |
+| Persistent Airflow | Webserver, scheduler and Postgres healthy. Intentional failure retried successfully on attempt two | `scheduler.log` |
+
+The three data workflows ran through Airflow CLI tests using an isolated metadata database. The live scheduler executed the retry probe. The recovery test used actual Kafka events and isolated local Delta storage. It did not interrupt the shared broker. See [README](README.md) for the commands and prerequisites. Cloud execution remains deferred.
+
+---
+
+# Historical verification matrix from December 9
 
 **Machine Specs:** 12 CPU cores, 15 GiB RAM, 250 GiB disk, Ubuntu 22.04, Docker 29.1.3, Python 3.10.12
 **Scale Used:** dev (10k orders)

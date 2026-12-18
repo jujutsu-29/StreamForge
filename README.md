@@ -10,7 +10,7 @@ End-to-end data platform demonstrating modern streaming + batch architecture:
 ```mermaid
 flowchart LR
     subgraph Generator["📦 Data Generator"]
-        G1[generate.py] --> G2[9 entities + defects]
+        G1[generate.py] --> G2[8 entities + defects]
     end
 
     subgraph Kafka["📨 Kafka (KRaft)"]
@@ -57,64 +57,53 @@ flowchart LR
     G10 --> V1
     V2 --> A1
     A1 --> S1
-</mermaid>
+```
 
 ---
 
 ## Quickstart
 
+Run the local development batch from the repository root with Docker Compose v2, Make and Python 3. Keep the continuous Bronze consumer stopped while running this command. Both modes share checkpoints.
+
 ```bash
-# 1. Start all services (Kafka, LocalStack, Postgres, Airflow, Spark)
-make up
-
-# 2. Generate data (10k orders, 8 entities, 2673 defects)
-make generate
-
-# 3. Create Kafka topics & produce events
-make kafka-topics
-make kafka-produce
-
-# 4. Run streaming to Bronze (one batch for testing)
-make stream-start    # or run once: docker run ... bronze_ingestion.py --once
-
-# 5. Build Silver layer (MERGE + quarantine)
-make silver-build
-make silver-quarantine
-make silver-recon
-
-# 6. Build Gold layer (SCD2 + facts)
-make gold-build
-
-# 7. Verify PII hashing
-make pii-scan
-
-# 8. Run SCD2 tests
-make gold-sc2-test
-
-# 9. Start Airflow UI (http://localhost:18080)
-make airflow-up
+make local-pipeline
 ```
 
----
+The batch runs Spark jobs sequentially with a limit of two CPUs and 3 GiB per Spark container. Bronze processes one topic at a time in this mode. On a memory-constrained laptop, run the test suite separately after the batch finishes.
 
-## Verification Results
+This starts Kafka and LocalStack, creates topics and buckets, regenerates the seed-42 CSV files in `data/generated/`, publishes one batch and processes all available events. It builds Silver and Gold, then checks foreign keys, quarantine, reconciliation, PII and contracts. The default salt is for synthetic local data only. Set `PII_SALT` before the first build to override it.
 
-Every claim below links to actual log files in [`EVIDENCE/`](EVIDENCE/).
+On fresh storage the job starts at the offsets recorded before publication. Existing Spark checkpoints take precedence. Bronze keeps prior batches. For a repeat publication, reconciliation compares new offsets with the generated input and checks all persisted business keys. LocalStack data may disappear after a restart.
 
-| Module | Step | Status | Evidence |
-|--------|------|--------|----------|
-| **M0** | `make up` / `make down` | ✅ PASS | [`m0_up.log`](EVIDENCE/m0_up.log) · [`m0_down.log`](EVIDENCE/m0_down.log) |
-| **M1** | Generate + deterministic | ✅ PASS | [`m1_generate.log`](EVIDENCE/m1_generate.log) · [`m1_determinism.log`](EVIDENCE/m1_determinism.log) |
-| **M2** | Kafka topics + produce | ✅ PASS | [`m2_kafka_produce.log`](EVIDENCE/m2_kafka_produce.log) |
-| **M3** | Streaming to Bronze | ✅ PASS | [`m3_streaming.log`](EVIDENCE/m3_streaming.log) |
-| **M4** | Silver build + quarantine + recon | ✅ PASS | [`m4_silver_build.log`](EVIDENCE/m4_silver_build.log) · [`m4_silver_quarantine.log`](EVIDENCE/m4_silver_quarantine.log) · [`m4_silver_recon.log`](EVIDENCE/m4_silver_recon.log) |
-| **M5** | Gold build + SCD2 tests | ✅ PASS | [`m5_gold_build_rerun.log`](EVIDENCE/m5_gold_build_rerun.log) · [`m5_gold_sc2_test.log`](EVIDENCE/m5_gold_sc2_test.log) |
-| **M5b** | PII verification | ✅ PASS | [`m5b_pii_verification_rerun.log`](EVIDENCE/m5b_pii_verification_rerun.log) |
-| **M6** | Airflow DAGs parse | ⚠️ PARTIAL | [`m6_airflow_ui.log`](EVIDENCE/m6_airflow_ui.log) |
+- `make stream-once` drains available Kafka events and exits. Without checkpoints or explicit offsets it starts at the earliest retained events.
+- `make local-check` runs the builds and checks against existing Bronze. Reconciliation uses the last saved publication offsets when available.
+- `make gold-sc2-test` checks Gold directly. `make pii-scan` reads Silver and Gold without updating them.
+- Find local reports under `data/evidence/` and `data/reconciliation/`. Silver validates events before deduplication and writes failed events to quarantine. Gold excludes rejected records. Order items for rejected orders remain in Silver and are counted separately during reconciliation.
 
-> **Note**: M3 crash recovery & reconciliation, M4 idempotent rerun, M6 DAG execution need Docker-in-Docker setup (not tested in this session).
+## Local Airflow
 
----
+Run these commands after the local pipeline has populated Bronze and the Spark dependency cache. Each command starts an isolated Airflow CLI container with a temporary SQLite metadata database and runs real Spark tasks against the shared local Delta tables. Run one command at a time.
+
+| Command | Work performed |
+|---|---|
+| `make dag-test` | Incremental Silver build, validation, Gold refresh, reconciliation, key and PII checks |
+| `make dag-quality-test` | Reconciliation, key checks, PII verification and schema contracts |
+| `make dag-backfill-test` | Replay December 20–21, 2025 from Bronze, rebuild Gold and reconcile |
+| `make dag-test-all` | Run the three workflows sequentially |
+
+Backfill accepts inclusive `start_date` and `end_date` parameters. It filters by the configured event timestamp for each topic, preserves the incremental ingestion watermark and merges into existing Silver. It does not republish to Kafka.
+
+For a scheduler retry test, run `make dag-fail-recover`. It starts the UI and Postgres, triggers a diagnostic task that intentionally fails once, checks that attempt two succeeds, and pauses the probe. Use `make airflow-down` after testing. The probe does not process marketplace data.
+
+For the optional scheduler and UI, run `make airflow-up` and open http://localhost:18080. DAGs start paused. Use `make airflow-down` to stop Airflow and Postgres while preserving volumes. CLI tests are independent of the UI history.
+
+## Local verification
+
+With Kafka running and no other publisher active, `make stream-reconcile` compares the saved starting offsets with Kafka end offsets and distinct Bronze offsets. `make stream-recovery-test` uses a new directory under `data/recovery-*` for each run. It terminates its own driver after the Delta write, restarts against that checkpoint, and checks every offset. The regular Bronze tables and checkpoints are untouched.
+
+The development batch published 50,939 events. Silver retained 50,203 records after quarantining 133 and removing 603 duplicates. Two order items belonged to rejected orders. Gold has 9,998 orders and 6,208 payments. Reconciliation checks all eight topics. Its Gold total counts business records and rolled-up line items, so it differs from physical table sizes.
+
+Local verification logs are in `EVIDENCE/retry/`. The CLI Airflow containers keep JSON reports in temporary storage. Use the Makefile checks outside Airflow to refresh host JSON reports.
 
 ## Key Features
 
@@ -122,20 +111,17 @@ Every claim below links to actual log files in [`EVIDENCE/`](EVIDENCE/).
 |---------|----------------|
 | **Bronze** | Append-only, idempotent via Delta MERGE on Kafka offsets |
 | **Silver** | MERGE upsert, late-data protection (`source.updated_at >= target.updated_at`), pipeline watermarks |
-| **Quarantine** | Validation rules: null FK, malformed email, invalid status, non-positive amounts |
+| **Quarantine** | Validation rules: missing business key or required value, malformed email, invalid status, non-positive amounts |
 | **Gold SCD2** | True MERGE-based SCD2 (close old row + insert new), point-in-time fact joins |
 | **Surrogate Keys** | Stable `xxhash64(business_key + salt)` — identical on rerun |
 | **PII** | Salted SHA-256 at Silver, verified in Gold (fails if raw found) |
-| **Airflow** | 3 DAGs, 2 retries + exponential backoff, parameterized backfill |
+| **Airflow** | 3 pipeline DAGs, a scheduler retry probe, 2 Spark task retries, parameterized backfill |
 
 ---
 
 ## Known Limitations
 
-- **M3 crash recovery**: Not re-tested this session (checkpoint exists in LocalStack)
-- **M4 idempotent rerun**: Not re-tested (watermark table exists in Silver)
-- **M6 DAG execution**: Requires Docker-in-Docker for `docker run` tasks; DAGs parse correctly
-- **Gold FK resolution**: `seller_sk` / `date_key` need alignment (SCD2 join logic uses `is_current` only)
+- **Recovery coverage** includes a driver interruption with a local Delta table and local checkpoint on the orders topic. Broker outages and LocalStack restarts are separate failure cases.
 - **PII salt**: Dev default in docker-compose; production must use secret manager
 
 ---

@@ -3,7 +3,8 @@ Configuration utilities for StreamForge Spark jobs.
 """
 
 import os
-from typing import Dict, Any
+from pyspark.sql import SparkSession
+from typing import Dict
 
 
 def get_spark_session(app_name: str, **kwargs) -> "SparkSession":

@@ -15,7 +15,6 @@ from typing import Dict
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, StringType, LongType, DateType, IntegerType, StructType, StructField
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -32,6 +31,19 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+
+def foreign_key_counts(facts, dimension, key):
+    """Classify each fact once, even when the dimension contains a -1 row."""
+    known = dimension.select(key).filter(F.col(key) != -1).distinct().withColumn("_known", F.lit(1))
+    row = facts.select(key).join(known, key, "left").agg(
+        F.count("*").alias("total"),
+        F.count("_known").alias("valid"),
+        F.count(F.when(F.col(key) == -1, 1)).alias("unknown"),
+    ).first()
+    resolved = row.valid + row.unknown
+    return dict(valid=row.valid, unknown=row.unknown, invalid=row.total - resolved,
+                resolved_pct=100.0 * resolved / row.total if row.total else 0.0)
 
 
 class GoldSCD2Test:
@@ -77,8 +89,8 @@ class GoldSCD2Test:
             assert has_scd2_cols, "dim_customer missing SCD2 columns"
 
             # Count current vs historical records
-            current_count = customer_df.filter(F.col("is_current") == True).count()
-            historical_count = customer_df.filter(F.col("is_current") == False).count()
+            current_count = customer_df.filter(F.col("is_current")).count()
+            historical_count = customer_df.filter(~F.col("is_current")).count()
             total_count = customer_df.count()
 
             results["dim_customer_current"] = current_count
@@ -94,7 +106,7 @@ class GoldSCD2Test:
             # For each customer_id, check that valid_from/valid_to ranges don't overlap
             from pyspark.sql import Window
             window_spec = Window.partitionBy("customer_id").orderBy("valid_from")
-            overlap_check = customer_df.filter(F.col("is_current") == False) \
+            overlap_check = customer_df.filter(~F.col("is_current")) \
                 .withColumn("next_valid_from", F.lead("valid_from").over(window_spec)) \
                 .filter(F.col("valid_to") > F.col("next_valid_from"))
             overlapping = overlap_check.count()
@@ -102,7 +114,7 @@ class GoldSCD2Test:
             assert overlapping == 0, f"Found {overlapping} overlapping valid ranges in dim_customer"
 
             # ASSERT: Exactly one is_current per customer_id
-            current_per_customer = customer_df.filter(F.col("is_current") == True).groupBy("customer_id").count()
+            current_per_customer = customer_df.filter(F.col("is_current")).groupBy("customer_id").count()
             multiple_current = current_per_customer.filter(F.col("count") > 1).count()
             results["dim_customer_multiple_current"] = multiple_current
             assert multiple_current == 0, f"Found {multiple_current} customers with multiple current records"
@@ -116,8 +128,8 @@ class GoldSCD2Test:
             results["dim_seller_has_scd2_cols"] = has_scd2_cols
             assert has_scd2_cols, "dim_seller missing SCD2 columns"
 
-            current_count = seller_df.filter(F.col("is_current") == True).count()
-            historical_count = seller_df.filter(F.col("is_current") == False).count()
+            current_count = seller_df.filter(F.col("is_current")).count()
+            historical_count = seller_df.filter(~F.col("is_current")).count()
             total_count = seller_df.count()
 
             dup_check = seller_df.groupBy("seller_id").count().filter(F.col("count") > 1)
@@ -125,7 +137,7 @@ class GoldSCD2Test:
 
             # ASSERT: Valid ranges do not overlap
             window_spec = Window.partitionBy("seller_id").orderBy("valid_from")
-            overlap_check = seller_df.filter(F.col("is_current") == False) \
+            overlap_check = seller_df.filter(~F.col("is_current")) \
                 .withColumn("next_valid_from", F.lead("valid_from").over(window_spec)) \
                 .filter(F.col("valid_to") > F.col("next_valid_from"))
             overlapping = overlap_check.count()
@@ -133,7 +145,7 @@ class GoldSCD2Test:
             assert overlapping == 0, f"Found {overlapping} overlapping valid ranges in dim_seller"
 
             # ASSERT: Exactly one is_current per seller_id
-            current_per_seller = seller_df.filter(F.col("is_current") == True).groupBy("seller_id").count()
+            current_per_seller = seller_df.filter(F.col("is_current")).groupBy("seller_id").count()
             multiple_current = current_per_seller.filter(F.col("count") > 1).count()
             results["dim_seller_multiple_current"] = multiple_current
             assert multiple_current == 0, f"Found {multiple_current} sellers with multiple current records"
@@ -156,7 +168,7 @@ class GoldSCD2Test:
         results = {}
 
         fact_orders = self.read_gold("fact_orders")
-        dim_customer = self.read_gold("dim_customer").filter(F.col("is_current") == True)
+        dim_customer = self.read_gold("dim_customer").filter(F.col("is_current"))
 
         if fact_orders.count() > 0 and dim_customer.count() > 0:
             # Check for orders with null customer_sk (late-arriving customer)
@@ -190,83 +202,26 @@ class GoldSCD2Test:
         logger.info("=== Testing Fact Foreign Keys (100% resolution) ===")
         results = {}
 
-        fact_orders = self.read_gold("fact_orders")
-        dim_customer = self.read_gold("dim_customer")
-        dim_seller = self.read_gold("dim_seller")
-        dim_date = self.read_gold("dim_date")
-
-        if fact_orders.count() > 0:
-            total_orders = fact_orders.count()
-
-            # Check customer_sk references - must be 100% valid or -1
-            if "customer_sk" in fact_orders.columns and "customer_sk" in dim_customer.columns:
-                # Count valid (inner join)
-                valid_customers = fact_orders.join(dim_customer, "customer_sk", "inner").count()
-                # Count null or -1 (unknown member)
-                unknown_customers = fact_orders.filter((F.col("customer_sk").isNull()) | (F.col("customer_sk") == -1)).count()
-                resolved_customers = valid_customers + unknown_customers
-
-                results["fact_orders_fk_customer_valid"] = valid_customers
-                results["fact_orders_fk_customer_unknown"] = unknown_customers
-                results["fact_orders_fk_customer_resolved_pct"] = (resolved_customers / total_orders * 100) if total_orders > 0 else 0
-
-                # ASSERT: 100% resolution
-                assert resolved_customers == total_orders, \
-                    f"fact_orders customer_sk: {total_orders - resolved_customers} unresolved out of {total_orders}"
-
-            # Check seller_sk references
-            if "seller_sk" in fact_orders.columns and "seller_sk" in dim_seller.columns:
-                valid_sellers = fact_orders.join(dim_seller, "seller_sk", "inner").count()
-                unknown_sellers = fact_orders.filter((F.col("seller_sk").isNull()) | (F.col("seller_sk") == -1)).count()
-                resolved_sellers = valid_sellers + unknown_sellers
-
-                results["fact_orders_fk_seller_valid"] = valid_sellers
-                results["fact_orders_fk_seller_unknown"] = unknown_sellers
-                results["fact_orders_fk_seller_resolved_pct"] = (resolved_sellers / total_orders * 100) if total_orders > 0 else 0
-
-                assert resolved_sellers == total_orders, \
-                    f"fact_orders seller_sk: {total_orders - resolved_sellers} unresolved out of {total_orders}"
-
-            # Check date_key references
-            if "date_key" in fact_orders.columns and "date_key" in dim_date.columns:
-                valid_dates = fact_orders.join(dim_date, "date_key", "inner").count()
-                unknown_dates = fact_orders.filter((F.col("date_key").isNull()) | (F.col("date_key") == -1)).count()
-                resolved_dates = valid_dates + unknown_dates
-
-                results["fact_orders_fk_date_valid"] = valid_dates
-                results["fact_orders_fk_date_unknown"] = unknown_dates
-                results["fact_orders_fk_date_resolved_pct"] = (resolved_dates / total_orders * 100) if total_orders > 0 else 0
-
-                assert resolved_dates == total_orders, \
-                    f"fact_orders date_key: {total_orders - resolved_dates} unresolved out of {total_orders}"
-
-        fact_payments = self.read_gold("fact_payments")
-        if fact_payments.count() > 0:
-            total_payments = fact_payments.count()
-
-            if "customer_sk" in fact_payments.columns and "customer_sk" in dim_customer.columns:
-                valid_customers = fact_payments.join(dim_customer, "customer_sk", "inner").count()
-                unknown_customers = fact_payments.filter((F.col("customer_sk").isNull()) | (F.col("customer_sk") == -1)).count()
-                resolved_customers = valid_customers + unknown_customers
-
-                results["fact_payments_fk_customer_valid"] = valid_customers
-                results["fact_payments_fk_customer_unknown"] = unknown_customers
-                results["fact_payments_fk_customer_resolved_pct"] = (resolved_customers / total_payments * 100) if total_payments > 0 else 0
-
-                assert resolved_customers == total_payments, \
-                    f"fact_payments customer_sk: {total_payments - resolved_customers} unresolved out of {total_payments}"
-
-            if "date_key" in fact_payments.columns and "date_key" in dim_date.columns:
-                valid_dates = fact_payments.join(dim_date, "date_key", "inner").count()
-                unknown_dates = fact_payments.filter((F.col("date_key").isNull()) | (F.col("date_key") == -1)).count()
-                resolved_dates = valid_dates + unknown_dates
-
-                results["fact_payments_fk_date_valid"] = valid_dates
-                results["fact_payments_fk_date_unknown"] = unknown_dates
-                results["fact_payments_fk_date_resolved_pct"] = (resolved_dates / total_payments * 100) if total_payments > 0 else 0
-
-                assert resolved_dates == total_payments, \
-                    f"fact_payments date_key: {total_payments - resolved_dates} unresolved out of {total_payments}"
+        dimensions = {
+            "customer_sk": self.read_gold("dim_customer"),
+            "seller_sk": self.read_gold("dim_seller"),
+            "date_key": self.read_gold("dim_date"),
+        }
+        for table, keys in {
+            "fact_orders": ("customer_sk", "seller_sk", "date_key"),
+            "fact_payments": ("customer_sk", "date_key"),
+            "fact_refunds": ("customer_sk", "date_key"),
+            "fact_seller_verification": ("seller_sk", "date_key"),
+        }.items():
+            facts = self.read_gold(table)
+            for key in keys:
+                counts = foreign_key_counts(facts, dimensions[key], key)
+                prefix = f"{table}_fk_{key.split('_')[0]}"
+                results.update({f"{prefix}_{k}": v for k, v in counts.items()})
+                assert counts["invalid"] == 0, f"{table} {key}: {counts} unresolved references"
+                assert counts["valid"] > 0, f"{table} {key}: no known references"
+                if key == "date_key":
+                    assert counts["unknown"] == 0, f"{table}: missing or out-of-range event dates"
 
         return results
 
@@ -338,7 +293,7 @@ class GoldSCD2Test:
             results["fact_orders_duplicate_order_sk"] = sk_duplicates
             assert sk_duplicates == 0, f"fact_orders: {sk_duplicates} duplicate order_sk found"
 
-            logger.info(f"fact_orders: no duplicate business keys or surrogate keys")
+            logger.info("fact_orders: no duplicate business keys or surrogate keys")
 
         fact_payments = self.read_gold("fact_payments")
         if fact_payments.count() > 0:
@@ -348,7 +303,7 @@ class GoldSCD2Test:
             results["fact_payments_duplicate_business_keys"] = duplicate_payments
             assert duplicate_payments == 0, f"fact_payments: {duplicate_payments} duplicate payment_id found"
 
-            logger.info(f"fact_payments: no duplicate business keys")
+            logger.info("fact_payments: no duplicate business keys")
 
         return results
 

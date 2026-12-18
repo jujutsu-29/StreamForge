@@ -6,7 +6,6 @@ Reads from generated CSV files and publishes to appropriate Kafka topics.
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -41,7 +40,7 @@ def get_partition_key(record: dict, entity: str) -> str:
         'order_items': 'order_id',
         'payments': 'order_id',
         'refunds': 'order_id',
-        'seller_verification': 'seller_id',
+        'seller_verifications': 'seller_id',
     }
     key_field = key_mapping.get(entity, 'id')
     return str(record.get(key_field, ''))
@@ -53,7 +52,19 @@ def produce_entity(producer: KafkaProducer, topic: str, df: pd.DataFrame, rate: 
 
     sent = 0
     errors = 0
-    start_time = time.time()
+    start_time = time.monotonic()
+    pending = []
+
+    def acknowledge():
+        nonlocal sent, errors
+        for future in pending:
+            try:
+                future.get(timeout=30)
+                sent += 1
+            except KafkaError as exc:
+                errors += 1
+                print(f"Error sending to {topic}: {exc}")
+        pending.clear()
 
     for _, row in df.iterrows():
         record = row.to_dict()
@@ -69,25 +80,23 @@ def produce_entity(producer: KafkaProducer, topic: str, df: pd.DataFrame, rate: 
 
         try:
             future = producer.send(topic, key=key, value=record)
-            future.get(timeout=10)
-            sent += 1
+            pending.append(future)
+            if len(pending) >= 500:
+                acknowledge()
         except KafkaError as e:
             errors += 1
             print(f"Error sending to {topic}: {e}")
 
         # Rate limiting
         if rate > 0:
-            elapsed = time.time() - start_time
-            expected = sent / rate
+            elapsed = time.monotonic() - start_time
+            expected = (sent + len(pending)) / rate
             if elapsed < expected:
                 time.sleep(expected - elapsed)
 
-        # Progress
-        if sent % 10000 == 0 and sent > 0:
-            print(f"  Sent {sent} records to {topic}...")
-
+    acknowledge()
     producer.flush()
-    elapsed = time.time() - start_time
+    elapsed = time.monotonic() - start_time
     print(f"Completed {topic}: {sent} sent, {errors} errors in {elapsed:.1f}s ({sent/elapsed:.0f} rec/s)")
 
     return sent, errors
@@ -137,7 +146,7 @@ def main():
 
             # Filter out duplicate marker rows if present
             if '_is_duplicate' in df.columns:
-                df = df[df['_is_duplicate'] != True]
+                df = df[~df['_is_duplicate'].eq(True)]
 
             sent, errors = produce_entity(producer, topic, df, args.rate, entity)
             total_sent += sent
@@ -146,7 +155,7 @@ def main():
     finally:
         producer.close()
 
-    print(f"\n=== Summary ===")
+    print("\n=== Summary ===")
     print(f"Total records sent: {total_sent}")
     print(f"Total errors: {total_errors}")
 

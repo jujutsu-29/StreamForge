@@ -5,10 +5,10 @@ Applied in Silver layer, verified in Gold layer.
 """
 
 import os
+import json
 import sys
 import logging
 import hashlib
-import json
 from typing import Dict, List
 
 from pyspark.sql import SparkSession, DataFrame
@@ -121,44 +121,21 @@ class PIIHasher:
         logger.info("=== Verifying Gold has no raw PII ===")
         results = {}
 
-        # Check dim_customer
-        customer_df = self.read_gold("dim_customer")
-        if customer_df.count() > 0:
-            for col in ['email', 'phone']:
-                if col in customer_df.columns:
-                    # Check if values look like hashed (64 hex chars) vs raw
-                    sample = customer_df.select(col).limit(100).collect()
-                    all_hashed = all(
-                        row[col] is None or (isinstance(row[col], str) and len(row[col]) == 64 and all(c in '0123456789abcdef' for c in row[col]))
-                        for row in sample
-                    )
-                    results[f"dim_customer_{col}_hashed"] = all_hashed
-                    logger.info(f"  dim_customer.{col}: {'HASHED' if all_hashed else 'RAW'}")
+        for topic, dimension in (("customers", "dim_customer"), ("sellers", "dim_seller")):
+            for table, df in ((topic, self.read_silver(topic)), (dimension, self.read_gold(dimension))):
+                fields = self.pii_fields[topic]
+                violations = df.agg(
+                    F.count("*").alias("rows"),
+                    *(F.count(F.when(~F.col(c).rlike("^[0-9a-f]{64}$"), 1)).alias(c)
+                      for c in fields)
+                ).first()
+                for field in fields:
+                    results[f"{table}_{field}_hashed"] = violations.rows > 0 and violations[field] == 0
 
-        # Check dim_seller
-        seller_df = self.read_gold("dim_seller")
-        if seller_df.count() > 0:
-            for col in ['email', 'phone', 'bank_account']:
-                if col in seller_df.columns:
-                    sample = seller_df.select(col).limit(100).collect()
-                    all_hashed = all(
-                        row[col] is None or (isinstance(row[col], str) and len(row[col]) == 64 and all(c in '0123456789abcdef' for c in row[col]))
-                        for row in sample
-                    )
-                    results[f"dim_seller_{col}_hashed"] = all_hashed
-                    logger.info(f"  dim_seller.{col}: {'HASHED' if all_hashed else 'RAW'}")
-
-        # Check fact tables don't have PII columns
-        fact_orders = self.read_gold("fact_orders")
-        pii_in_fact = [c for c in ['email', 'phone', 'bank_account'] if c in fact_orders.columns]
-        results["fact_orders_no_pii"] = len(pii_in_fact) == 0
-        logger.info(f"  fact_orders PII columns: {pii_in_fact if pii_in_fact else 'None'}")
-
-        fact_payments = self.read_gold("fact_payments")
-        pii_in_fact = [c for c in ['email', 'phone', 'bank_account'] if c in fact_payments.columns]
-        results["fact_payments_no_pii"] = len(pii_in_fact) == 0
-        logger.info(f"  fact_payments PII columns: {pii_in_fact if pii_in_fact else 'None'}")
-
+        for table in ("fact_orders", "fact_payments", "fact_refunds", "fact_seller_verification"):
+            results[f"{table}_no_pii"] = not set(self.read_gold(table).columns).intersection(
+                self.pii_fields["sellers"]
+            )
         return results
 
     def write_silver_pii_hashed(self, topic: str) -> None:
@@ -172,7 +149,7 @@ class PIIHasher:
             logger.info(f"Writing PII-hashed Silver {topic} to {table_path}")
             hashed_df.write.format("delta").mode("overwrite").option("mergeSchema", "true").save(table_path)
 
-    def run(self, topics: List[str] = None) -> Dict:
+    def run(self, topics: List[str] = None, verify_only: bool = False) -> Dict:
         """Run PII hashing on Silver and verification on Gold."""
         if not self.spark:
             self.create_spark_session()
@@ -181,14 +158,13 @@ class PIIHasher:
             topics = list(self.pii_fields.keys())
 
         logger.info("=== Hashing PII in Silver ===")
-        for topic in topics:
+        for topic in ([] if verify_only else topics):
             self.write_silver_pii_hashed(topic)
 
         logger.info("=== Verifying Gold has no raw PII ===")
         results = self.verify_gold_no_raw_pii()
 
         # Save results
-        import json
         os.makedirs("/opt/data/evidence", exist_ok=True)
         with open("/opt/data/evidence/pii_verification.json", "w") as f:
             json.dump(results, f, indent=2)
@@ -208,12 +184,13 @@ def main():
     parser = argparse.ArgumentParser(description="StreamForge PII Hashing")
     parser.add_argument("--topics", nargs="+", help="Specific topics to hash (default: all with PII)")
 
+    parser.add_argument("--verify-only", action="store_true", help="Scan Silver and Gold without rewriting data")
     args = parser.parse_args()
 
     hasher = PIIHasher()
 
     try:
-        hasher.run(args.topics)
+        hasher.run(args.topics, verify_only=args.verify_only)
     except Exception as e:
         logger.error(f"PII hashing failed: {e}", exc_info=True)
         sys.exit(1)

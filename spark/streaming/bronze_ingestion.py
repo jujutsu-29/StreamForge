@@ -10,15 +10,16 @@ Idempotent writes via Delta MERGE on (topic, partition, offset).
 No deduplication in Bronze - that happens in Silver layer.
 """
 
+import json
 import os
 import sys
 import signal
 import logging
-from typing import Dict, Any
+from typing import Any
 
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType, LongType, StringType
+from pyspark.sql.types import LongType
 
 # Add common to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -47,6 +48,7 @@ class BronzeIngestion:
         self.spark = None
         self.queries = {}
         self.shutdown_requested = False
+        self.available_now = False
 
         # Register signal handlers for graceful shutdown
         signal.signal(signal.SIGTERM, self._signal_handler)
@@ -87,6 +89,9 @@ class BronzeIngestion:
         # Override subscribe to single topic
         config = kafka_config.copy()
         config["subscribe"] = topic
+        offsets = config["startingOffsets"]
+        if offsets.lstrip().startswith("{"):
+            config["startingOffsets"] = json.dumps({topic: json.loads(offsets)[topic]})
 
         df = self.spark.readStream \
             .format("kafka") \
@@ -97,19 +102,35 @@ class BronzeIngestion:
 
     def parse_kafka_message(self, df: DataFrame, schema) -> DataFrame:
         """Parse Kafka message value using the provided schema."""
-        from pyspark.sql.functions import from_json, col
+        # Consume both the generator's wire names and canonical Delta names.
+        aliases = {
+            "price": "base_price",
+            "total_price": "line_total",
+            "method": "payment_method",
+            "processor_txn_id": "processor_transaction_id",
+            "order_ts": "order_timestamp",
+            "payment_ts": "payment_timestamp",
+            "refund_ts": "refund_timestamp",
+            "verification_ts": "verification_timestamp",
+        }
+        wire_schema = type(schema)(list(schema.fields))
+        for field in schema:
+            if field.name in aliases:
+                wire_schema.add(aliases[field.name], field.dataType)
+
 
         # Extract value as string and parse JSON, KEEP all Kafka metadata
         parsed = df.select(
             F.col("key").cast("string").alias("key"),
-            F.from_json(F.col("value").cast("string"), schema).alias("data"),
+            F.from_json(F.col("value").cast("string"), wire_schema).alias("data"),
             F.col("topic").alias("_kafka_topic"),
             F.col("partition").alias("_kafka_partition"),
             F.col("offset").alias("_kafka_offset"),
             F.col("timestamp").alias("_kafka_timestamp")
         ).select(
             "key", "_kafka_topic", "_kafka_partition", "_kafka_offset", "_kafka_timestamp",
-            "data.*"
+            *(F.coalesce(F.col(f"data.{name}"), F.col(f"data.{aliases[name]}")).alias(name)
+              if name in aliases else F.col(f"data.{name}") for name in schema.names)
         )
 
         # Add processing metadata
@@ -182,7 +203,7 @@ class BronzeIngestion:
         query = df.writeStream \
             .foreachBatch(foreach_batch_function) \
             .option("checkpointLocation", checkpoint_path) \
-            .trigger(processingTime="30 seconds") \
+            .trigger(**({"availableNow": True} if self.available_now else {"processingTime": "30 seconds"})) \
             .start()
 
         return query
@@ -224,6 +245,9 @@ class BronzeIngestion:
             # Write to Bronze
             query = self.write_to_bronze(parsed_df, topic)
             self.queries[topic] = query
+            if self.available_now:
+                # Bound concurrent Kafka readers and Delta writers on laptops.
+                query.awaitTermination()
 
             logger.info(f"Stream for {topic} started with query ID: {query.id}")
 
@@ -276,36 +300,13 @@ def main():
     ingestion = BronzeIngestion()
 
     try:
+        ingestion.available_now = args.once or args.wait_for_data
         ingestion.start_streaming()
 
-        if args.once or args.wait_for_data:
-            # For testing: wait for all data to be processed
-            import time
-            # Wait for all streams to process all available data
-            max_wait = 300  # 5 minutes max
-            start_time = time.time()
-            while time.time() - start_time < max_wait:
-                # Check if all streams have no more data to process
-                all_idle = True
-                for topic, query in ingestion.queries.items():
-                    if query.isActive:
-                        recent_progress = query.recentProgress
-                        if recent_progress and len(recent_progress) > 0:
-                            last_progress = recent_progress[-1]
-                            if last_progress.numInputRows > 0:
-                                all_idle = False
-                                break
-                        else:
-                            # No recent progress yet, check if query is still initializing
-                            all_idle = False
-                            break
-                if all_idle:
-                    logger.info("All streams have processed all available data")
-                    break
-                time.sleep(5)
+        if ingestion.available_now:
             ingestion.stop_all()
         else:
-            ingestion.await_termination()
+            ingestion.spark.streams.awaitAnyTermination()
 
     except Exception as e:
         logger.error(f"Streaming job failed: {e}", exc_info=True)

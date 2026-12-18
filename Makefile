@@ -5,6 +5,15 @@ COMPOSE_FILE_M0_M2 := infra/docker/docker-compose.minimal.yml
 COMPOSE_FILE_M3 := infra/docker/docker-compose.m3.yml
 COMPOSE_FILE := infra/docker/docker-compose.minimal.yml
 PROJECT_NAME := streamforge
+PII_SALT ?= streamforge-pii-salt-2026-dev-only
+export PII_SALT
+SPARK_LIMIT ?= 3g
+SPARK_RUN = docker run --rm --user root --cpus=2 --memory=$(SPARK_LIMIT) --memory-swap=$(SPARK_LIMIT) --network streamforge_streamforge-network \
+	-e PII_SALT -e KAFKA_END_OFFSETS -e KAFKA_STARTING_OFFSETS \
+	-v $(CURDIR)/spark:/opt/spark-apps -v $(CURDIR)/data:/opt/data \
+	-v $(CURDIR)/spark/ivy2:/root/.ivy2
+SPARK_PACKAGES = io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470
+SPARK_SUBMIT = $(SPARK_RUN) spark:3.5.0 /opt/spark/bin/spark-submit --master local[2] --driver-memory 768m --conf spark.ui.enabled=false --conf spark.sql.shuffle.partitions=8 --conf spark.databricks.delta.snapshotPartitions=4 --packages $(SPARK_PACKAGES)
 
 .PHONY: help up down status logs clean generate verify-gen \
         kafka-topics kafka-produce kafka-verify \
@@ -20,7 +29,8 @@ help:
 	@echo "StreamForge - Real-Time Marketplace Data Platform"
 	@echo ""
 	@echo "Core Commands:"
-	@echo "  make up              - Start all services (Kafka, LocalStack, Postgres, Airflow, Spark)"
+	@echo "  make local-pipeline  - Run a generated batch through local Kafka, Delta and validation"
+	@echo "  make up              - Start minimal Kafka services"
 	@echo "  make down            - Stop all services"
 	@echo "  make status          - Show service health status"
 	@echo "  make logs            - Show logs for all services"
@@ -41,6 +51,29 @@ help:
 # ============================================================
 # M0: Repo and Environment
 # ============================================================
+.PHONY: local-pipeline local-check
+local-pipeline:
+	@docker network inspect streamforge_streamforge-network >/dev/null 2>&1 || docker network create streamforge_streamforge-network
+	docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) up -d --wait kafka localstack
+	docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) run --rm --no-deps s3-setup
+	$(MAKE) kafka-topics
+	$(MAKE) generate
+	@set -e; offsets=$$(docker exec streamforge-kafka kafka-get-offsets --bootstrap-server kafka:9092 | python3 generator/kafka_offsets.py); \
+	$(MAKE) kafka-produce; \
+	printf '%s' "$$offsets" > data/generated/kafka_offsets.json; \
+	export KAFKA_STARTING_OFFSETS="$$offsets"; \
+	$(MAKE) stream-once; \
+	$(MAKE) local-check
+
+local-check:
+	$(MAKE) silver-build
+	$(MAKE) gold-build
+	$(MAKE) gold-sc2-test
+	$(MAKE) silver-quarantine
+	$(MAKE) silver-recon
+	$(MAKE) pii-scan
+	$(MAKE) contracts-check
+
 up:
 	@echo "Starting StreamForge services..."
 	docker compose -f $(COMPOSE_FILE) -p $(PROJECT_NAME) up -d
@@ -79,7 +112,7 @@ generate:
 		-v $(PWD)/generator:/app/generator \
 		-v $(PWD)/data/generated:/app/data/generated \
 		python:3.11-slim \
-		/bin/bash -c "pip install faker==24.1.0 pandas==2.2.0 && python /app/generator/generate.py --scale dev --seed 42"
+		/bin/bash -c "pip install faker==24.1.0 pandas==2.2.0 && python /app/generator/generate.py --scale dev --seed 42 --output /app/data/generated"
 
 verify-gen:
 	@echo "Verifying deterministic generation..."
@@ -94,8 +127,7 @@ verify-gen:
 # ============================================================
 kafka-topics:
 	@echo "Creating Kafka topics..."
-	docker compose -f $(COMPOSE_FILE_M0_M2) -p $(PROJECT_NAME) exec -T kafka \
-		/bin/bash -c "source /app/kafka/create_topics.sh"
+	docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) exec -T kafka bash < kafka/create_topics.sh
 
 kafka-produce:
 	@echo "Producing events to Kafka..."
@@ -115,6 +147,10 @@ kafka-verify:
 # ============================================================
 # M3: Structured Streaming to Bronze
 # ============================================================
+.PHONY: stream-once
+stream-once:
+	$(SPARK_SUBMIT),org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0 /opt/spark-apps/streaming/bronze_ingestion.py --once
+
 stream-start:
 	@echo "Starting Structured Streaming job (Bronze Ingestion)..."
 	docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) up -d spark-streaming
@@ -137,45 +173,36 @@ stream-restart:
 	@sleep 5
 	@make stream-start
 
+.PHONY: stream-recovery-test
+RECOVERY_SUBMIT = $(SPARK_SUBMIT),org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0 /opt/spark-apps/streaming/recovery_check.py
+stream-recovery-test:
+	@set -e; path=/opt/data/$$(basename "$$(mktemp -d data/recovery-XXXXXXXX)"); \
+	offsets=$$(docker exec streamforge-kafka kafka-get-offsets --bootstrap-server kafka:9092 | python3 generator/kafka_offsets.py); \
+	export KAFKA_END_OFFSETS="$$offsets"; \
+	code=0; $(RECOVERY_SUBMIT) crash "$$path" || code=$$?; \
+	test "$$code" = 73; \
+	$(RECOVERY_SUBMIT) restart "$$path"
+
 stream-reconcile:
-	@echo "Running Kafka end offsets vs Bronze reconciliation..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		-v $(PWD)/kafka:/app/kafka \
-		python:3.11-slim \
-		/bin/bash -c "pip install delta-spark==3.2.0 pyspark==3.5.0 boto3==1.34.0 kafka-python==2.0.2 -q && cd /opt/spark-apps && python streaming/reconcile_bronze.py"
+	@set -e; offsets=$$(docker exec streamforge-kafka kafka-get-offsets --bootstrap-server kafka:9092 | python3 generator/kafka_offsets.py); \
+	export KAFKA_END_OFFSETS="$$offsets"; \
+	$(SPARK_SUBMIT) /opt/spark-apps/streaming/reconcile_bronze.py
+
 
 # ============================================================
 # M4: Silver and Data Quality
 # ============================================================
 silver-build:
 	@echo "Building Silver layer with deduplication and MERGE..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/silver_build.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/silver_build.py $(SILVER_ARGS)
 
 silver-quarantine:
 	@echo "Checking quarantine table against defect log..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/silver_quarantine.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/silver_quarantine.py
 
 silver-recon:
 	@echo "Generating Silver reconciliation table..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/silver_recon.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/silver_recon.py
 
 silver-rerun:
 	@echo "Verifying idempotent rerun..."
@@ -187,21 +214,11 @@ silver-rerun:
 # ============================================================
 gold-build:
 	@echo "Building Gold dimensional model..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/gold_build.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/gold_build.py
 
 gold-sc2-test:
 	@echo "Testing SCD2 history and late-arriving facts..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/gold_sc2_test.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/gold_sc2_test.py
 
 gold-late-test:
 	@echo "Testing late-arriving fact (included in gold-sc2-test)..."
@@ -212,53 +229,52 @@ gold-late-test:
 # ============================================================
 pii-scan:
 	@echo "Verifying no raw PII in Gold tables..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		spark:3.5.0 \
-		/bin/bash -c "cd /opt/spark-apps && /opt/spark/bin/spark-submit --packages io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.470 --repositories https://repo1.maven.org/maven2 batch/pii_hash.py"
+	$(SPARK_SUBMIT) /opt/spark-apps/batch/pii_hash.py --verify-only
 
 contracts-check:
 	@echo "Validating data contracts..."
-	docker run --rm --network streamforge_streamforge-network \
-		-v $(PWD)/spark:/opt/spark-apps \
-		-v $(PWD)/data:/opt/data \
-		-v $(PWD)/spark/ivy2:/root/.ivy2 \
-		-v $(PWD)/contracts:/app/contracts \
-		spark:3.5.0 \
-		/bin/bash -c "pip install pyyaml -q && cd /opt/spark-apps && python /app/contracts/validator.py --contracts-dir /app/contracts"
+	$(SPARK_RUN) -v $(CURDIR)/contracts:/app/contracts:ro spark:3.5.0 \
+		/bin/bash -c "pip install pyyaml -q && /opt/spark/bin/spark-submit --master local[2] --driver-memory 768m --conf spark.ui.enabled=false --packages $(SPARK_PACKAGES) /app/contracts/validator.py --contracts-dir /app/contracts --gold-path s3a://gold"
 
 # ============================================================
 # M6: Airflow Orchestration
 # ============================================================
-airflow-up:
+airflow-up: airflow-image
 	@echo "Starting Airflow stack..."
 	docker compose -f infra/docker/docker-compose.m3.yml -p streamforge up -d airflow
 	@echo "Waiting for Airflow to be ready..."
-	@sleep 30
+	bash infra/docker/check-airflow.sh
 	@echo "Airflow UI: http://localhost:18080 (admin/admin)"
 
 airflow-down:
 	@echo "Stopping Airflow stack..."
-	docker compose -f infra/docker/docker-compose.m3.yml -p streamforge down -v
+	docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) stop airflow postgres
 
-dag-test:
+DAG_TEST = docker compose -f $(COMPOSE_FILE_M3) -p $(PROJECT_NAME) run --rm --no-deps --entrypoint /bin/bash airflow /opt/run-dag.sh
+
+.PHONY: airflow-image dag-quality-test dag-backfill-test dag-test-all
+airflow-image:
+	docker build -t streamforge-airflow:local infra/docker/runtime
+
+dag-test: airflow-image
 	@echo "Testing batch_silver_gold DAG..."
-	docker exec streamforge-airflow airflow dags test batch_silver_gold 2026-01-01
+	$(DAG_TEST) batch_silver_gold 2026-01-01
 
-dag-fail-recover:
-	@echo "Testing quality_and_recon DAG (with deliberate failure simulation)..."
-	docker exec streamforge-airflow airflow dags test quality_and_recon 2026-01-01
+dag-fail-recover: airflow-up
+	bash infra/docker/check-retry.sh
 
-dag-backfill-test:
+dag-quality-test: airflow-image
+	@echo "Testing quality_and_recon DAG..."
+	$(DAG_TEST) quality_and_recon 2026-01-01
+
+dag-backfill-test: airflow-image
 	@echo "Testing backfill DAG..."
-	docker exec streamforge-airflow airflow dags test backfill 2026-01-01 -c '{"start_date": "2026-01-01", "end_date": "2026-01-02", "rerun": false}'
+	$(DAG_TEST) backfill 2026-01-01 -c '{"start_date": "2025-12-20", "end_date": "2025-12-21"}'
 
 dag-test-all:
 	@make dag-test
 	@make dag-backfill-test
-	@make dag-fail-recover
+	@make dag-quality-test
 
 # ============================================================
 # M7: AWS & Hive-style Tables
@@ -293,23 +309,18 @@ cloud-down:
 # M11: CI/CD & Docs
 # ============================================================
 ci-local:
-	@echo "Running local CI checks..."
-	@echo "1. Lint..."
-	@pip install ruff==0.4.0 && ruff check .
-	@echo "2. Unit tests..."
-	@pip install pytest==8.0.0 && pytest tests/ -v
-	@echo "3. Contract check..."
-	@make contracts-check
-	@echo "4. Small-scale pipeline test..."
-	@make generate && make kafka-topics && make kafka-produce && make stream-start && sleep 30 && make stream-kill && make silver-build
+	python3 -m ruff check .
+	python3 -m pytest tests -q
 
 docs-build:
-	@echo "Building documentation..."
-	@echo "README, RUNBOOK, DECISIONS, INTERVIEW_NOTES generated"
+	@test -s README.md && test -s VERIFY.md && test -s docs/DECISIONS.md
 
-verify-all:
-	@echo "Running full VERIFY.md audit..."
-	@python quality/verify_all.py
+verify-all: docs-build
+	$(MAKE) ci-local
+	$(MAKE) local-pipeline
+	$(MAKE) stream-reconcile
+	$(MAKE) dag-test-all
+
 
 # ============================================================
 # Utility

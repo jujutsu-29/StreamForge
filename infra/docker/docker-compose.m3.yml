@@ -1,4 +1,3 @@
-version: '3.8'
 
 services:
   # ============================================================
@@ -114,7 +113,7 @@ services:
       SPARK_EXECUTOR_MEMORY: 2g
       SPARK_EXECUTOR_CORES: 2
       IVY_HOME: /tmp/spark/ivy2
-      PII_SALT: "streamforge-pii-salt-2026-dev-only"
+      PII_SALT: "${PII_SALT:-streamforge-pii-salt-2026-dev-only}"
     volumes:
       - ../../spark:/opt/spark-apps
       - ../../data:/opt/data
@@ -129,6 +128,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: "2"
           memory: 4G
         reservations:
           memory: 2G
@@ -158,36 +158,39 @@ services:
   # Airflow Standalone (webserver + scheduler in one)
   # ============================================================
   airflow:
-    image: apache/airflow:2.9.0-python3.11
+    build: ./runtime
+    image: streamforge-airflow:local
     hostname: airflow
     container_name: streamforge-airflow
-    entrypoint: /bin/bash
-    command: >
-      -c "
-      airflow db migrate &&
-      airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com &&
-      airflow standalone
-      "
+    command: ["bash", "/opt/start-airflow.sh"]
     environment:
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__PARALLELISM: '1'
+      AIRFLOW__WEBSERVER__WORKERS: '1'
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: '1'
+      AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: '120'
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
       AIRFLOW__WEBSERVER__SECRET_KEY: streamforge-secret-key
-      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'false'
       _AIRFLOW_DB_MIGRATE: 'true'
       _AIRFLOW_WWW_USER_CREATE: 'true'
       _AIRFLOW_WWW_USER_USERNAME: admin
       _AIRFLOW_WWW_USER_PASSWORD: admin
-      PII_SALT: "streamforge-pii-salt-2026-dev-only"
+      PII_SALT: "${PII_SALT:-streamforge-pii-salt-2026-dev-only}"
     ports:
-      - "18080:8080"
+      - "127.0.0.1:18080:8080"
     volumes:
-      - ../../dags:/opt/airflow/dags
-      - ../../spark:/opt/spark-apps
-      - ../../data:/opt/data
+      - ./start-airflow.sh:/opt/start-airflow.sh:ro
+      - ./run-dag.sh:/opt/run-dag.sh:ro
+      - ../../dags:/opt/airflow/dags:ro
+      - ../../spark:/opt/spark-apps:ro
+      - ../../contracts:/opt/contracts:ro
+      - ../../data/generated:/opt/data/generated:ro
       - airflow_logs:/opt/airflow/logs
-      - /var/run/docker.sock:/var/run/docker.sock
+    tmpfs:
+      - /opt/data:uid=50000,gid=0,mode=0750
     depends_on:
       postgres:
         condition: service_healthy
@@ -196,9 +199,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4G
+          cpus: "2"
+          memory: ${AIRFLOW_MEMORY_LIMIT:-3G}
         reservations:
-          memory: 2G
+          memory: 384M
 
 volumes:
   kafka_data:

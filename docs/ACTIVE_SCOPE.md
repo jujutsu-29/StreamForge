@@ -1,6 +1,6 @@
 # StreamForge Active Scope (Tier 1 Only)
 
-**Last Updated:** 2026-12-09
+**Scope recorded December 9, 2026.** For current local results and corrections to older implementation notes, see [the December 18 verification matrix](../VERIFY.md).
 **Source of Truth:** This file is the **only** active scope. Do not build, scaffold, or install dependencies for anything marked SKIPPED.
 
 ---

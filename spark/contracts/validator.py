@@ -9,10 +9,10 @@ import os
 import sys
 import yaml
 import logging
-from typing import Dict, List, Set
+from typing import Dict, List
 
-from pyspark.sql import SparkSession, DataFrame
-from pyspark.sql.types import *
+from pyspark.sql import SparkSession
+from pyspark.sql.types import BooleanType, DataType, DateType, DoubleType, IntegerType, LongType, StringType, TimestampType
 
 # Configure logging
 logging.basicConfig(

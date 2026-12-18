@@ -11,15 +11,15 @@ import shutil
 from datetime import datetime, timedelta
 
 import pytest
-from pyspark.sql import SparkSession, Row
 from pyspark.sql import functions as F
-from pyspark.sql.types import *
+from pyspark.sql import SparkSession, Row
+from pyspark.sql.types import BooleanType, LongType, StringType, StructField, StructType, TimestampType
 
 # Add project paths
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark', 'batch'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'spark', 'common'))
 
-from gold_build import build_scd2_versions, merge_scd2, add_unknown_member
+from gold_build import build_scd2_versions, merge_scd2
 
 
 @pytest.fixture(scope="session")
@@ -93,9 +93,9 @@ class TestSCD2:
         assert c1_versions[2].valid_to is None  # current
 
         # Check is_current
-        assert c1_versions[0].is_current == False
-        assert c1_versions[1].is_current == False
-        assert c1_versions[2].is_current == True
+        assert c1_versions[0].is_current is False
+        assert c1_versions[1].is_current is False
+        assert c1_versions[2].is_current is True
 
         # Check surrogate keys are stable (same input = same key)
         sks = [r.customer_sk for r in c1_versions]
@@ -144,7 +144,7 @@ class TestSCD2:
 
         # In gold_build pattern, we build SCD2 from Bronze (ALL versions with correct intervals)
         # and then MERGE those versions. The merge receives ALL versions, old ones re-closed.
-        new_time = base_time + timedelta(days=20)
+        base_time + timedelta(days=20)
         v2_schema = StructType([
             StructField("customer_id", StringType(), False),
             StructField("email", StringType(), True),
@@ -184,13 +184,13 @@ class TestSCD2:
         assert len(c1) == 3
         # Original v1: unchanged
         assert c1[0].valid_to == base_time + timedelta(days=10)
-        assert c1[0].is_current == False
+        assert c1[0].is_current is False
         # Original v2: now closed (was current, now has valid_to)
         assert c1[1].valid_from == base_time + timedelta(days=10)
         assert c1[1].valid_to == base_time + timedelta(days=20)
-        assert c1[1].is_current == False
+        assert c1[1].is_current is False
         # New version: current
-        assert c1[2].is_current == True
+        assert c1[2].is_current is True
         assert c1[2].valid_from == base_time + timedelta(days=20)
         assert c1[2].valid_to is None
 
@@ -218,7 +218,6 @@ class TestSCD2:
         fact_df = spark.createDataFrame(fact_data)
 
         # Point-in-time join
-        from pyspark.sql import functions as F
         joined = fact_df.alias("f").join(
             dim_df.alias("d"),
             (F.col("f.customer_id") == F.col("d.customer_id")) &
@@ -236,3 +235,38 @@ class TestSCD2:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+def test_foreign_keys_classify_each_fact_once(spark):
+    from gold_sc2_test import foreign_key_counts
+
+    facts = spark.createDataFrame([(1,), (-1,), (2,), (None,)], "sk long")
+    dimension = spark.createDataFrame([(1,), (1,), (-1,)], "sk long")
+    assert foreign_key_counts(facts, dimension, "sk") == {
+        "valid": 1, "unknown": 1, "invalid": 2, "resolved_pct": 50.0
+    }
+
+
+def test_bronze_generator_fields(spark):
+    import json
+    from common.schemas import TOPIC_SCHEMAS
+    from streaming.bronze_ingestion import BronzeIngestion
+
+    timestamp = "2025-01-01T00:00:00+00:00"
+    for topic, payload, expected in [
+        ("orders", {"order_ts": timestamp, "seller_id": "S1"}, {"seller_id": "S1"}),
+        ("orders", {"order_timestamp": timestamp}, {}),
+        ("payments", {"payment_ts": timestamp, "payment_method": "card"}, {"method": "card"}),
+        ("refunds", {"refund_ts": timestamp}, {}),
+        ("seller_verification", {"verification_ts": timestamp}, {}),
+        ("order_items", {"line_total": 17.5}, {"total_price": 17.5}),
+        ("products", {"base_price": 12.5}, {"price": 12.5}),
+    ]:
+        df = spark.createDataFrame(
+            [("k", json.dumps(payload), topic, 0, 1, datetime(2025, 1, 1))],
+            "key string, value string, topic string, partition int, offset long, timestamp timestamp",
+        )
+        parsed = BronzeIngestion.parse_kafka_message(None, df, TOPIC_SCHEMAS[topic]).first()
+        for name, value in expected.items():
+            assert parsed[name] == value
+        if timestamp in payload.values():
+            assert parsed[BronzeIngestion._get_event_time_column(None, topic)] is not None
